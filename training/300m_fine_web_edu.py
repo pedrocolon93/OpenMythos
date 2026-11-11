@@ -31,6 +31,7 @@ On Modal (recommended; see modal_300m.py for the budget arithmetic):
     modal run --detach modal_300m.py::train
 """
 
+import dataclasses
 import json
 import os
 import sys
@@ -42,6 +43,7 @@ from torch.utils.data import DataLoader
 from contextlib import nullcontext
 
 from open_mythos import OpenMythos
+from open_mythos.main import ConceptFusion
 from open_mythos.variants import mythos_300m
 from open_mythos.tokenizer import MythosTokenizer
 
@@ -100,6 +102,181 @@ def peak_tflops(device_name: str) -> float | None:
 
 
 # ---------------------------------------------------------------------------
+# ConceptNet channel
+# ---------------------------------------------------------------------------
+
+# Positions are labelled by what the real table injects AT them, which is how
+# a single run can carry its own control. The channel delivers a vector to
+# span_end and unigram positions and nothing to the others, so a gain
+# concentrated on span_end is the channel doing work, while a gain spread
+# evenly across all four is the arm's extra parameters or its gate doing
+# something unrelated to ConceptNet.
+#
+# These say what is injected at a position, not what can reach it: once a
+# vector joins the residual stream, causal attention can carry it to any later
+# position. So `after_span` and `none` are not placebo positions and a gain
+# there is not by itself wrong -- the signal is the GRADIENT across the four,
+# not any one of them.
+CATEGORIES = ("span_end", "unigram", "after_span", "none")
+AFTER_SPAN_WINDOW = 16
+
+
+def concept_overrides_from_env() -> dict | None:
+    """
+    The concept channel's config, or None when MYTHOS_CONCEPT_TABLE is unset.
+
+    Every concept field of MythosConfig is set here and the set is checked
+    against the dataclass, for the same reason `tests/concept_benchmark.py`
+    does it: a field left at its default by omission produces an arm that
+    trains, reports the setting it was asked for, and does not have it. That
+    failure is invisible in the results, because "no effect" is also what a
+    working arm might honestly report.
+
+    Returns:
+        A dict of config overrides, or None to leave the channel off.
+    """
+    if not os.environ.get("MYTHOS_CONCEPT_TABLE"):
+        return None
+    env = os.environ.get
+    overrides = {
+        "use_concept_injection": True,
+        "concept_dim": 300,
+        "concept_max_span": int(env("MYTHOS_CONCEPT_MAX_SPAN", 6)),
+        "concept_sites": tuple(env("MYTHOS_CONCEPT_SITES", "e").split(",")),
+        "concept_combiner": env("MYTHOS_CONCEPT_COMBINER", "mean"),
+        "concept_attn_dim": 64,
+        "concept_gate_init": float(env("MYTHOS_CONCEPT_GATE_INIT", 0.0)),
+        "concept_walk": env("MYTHOS_CONCEPT_WALK", "none"),
+        "concept_walk_k": int(env("MYTHOS_CONCEPT_WALK_K", 4)),
+        "concept_walk_fanout": int(env("MYTHOS_CONCEPT_WALK_FANOUT", 4)),
+        "concept_walk_gate_init": float(env("MYTHOS_CONCEPT_WALK_GATE_INIT", 0.0)),
+        "concept_router": env("MYTHOS_CONCEPT_ROUTER", "none"),
+        "concept_router_paths": tuple(
+            env("MYTHOS_CONCEPT_ROUTER_PATHS", "none,own,memory").split(",")
+        ),
+        "concept_router_mode": env("MYTHOS_CONCEPT_ROUTER_MODE", "soft"),
+        "concept_router_temp": float(env("MYTHOS_CONCEPT_ROUTER_TEMP", 1.0)),
+        "concept_router_halt": env("MYTHOS_CONCEPT_ROUTER_HALT", "free"),
+        "concept_router_gate_init": float(env("MYTHOS_CONCEPT_ROUTER_GATE_INIT", 0.0)),
+        "concept_router_mem_gate_init": float(
+            env("MYTHOS_CONCEPT_ROUTER_MEM_GATE_INIT", 0.0)
+        ),
+    }
+    known = {
+        f.name
+        for f in dataclasses.fields(mythos_300m())
+        if f.name == "use_concept_injection" or f.name.startswith("concept_")
+    }
+    missing, stray = known - overrides.keys(), overrides.keys() - known
+    if missing or stray:
+        raise RuntimeError(
+            f"concept_overrides_from_env() is out of step with MythosConfig: "
+            f"missing={sorted(missing)} unknown={sorted(stray)}"
+        )
+    return overrides
+
+
+def build_category_fusion(cfg, table_path: str, device):
+    """
+    A lookup used only to label eval positions, never to train.
+
+    Built from the real table with the plainest settings regardless of the
+    arm's own, so that every run -- the control included -- is broken down the
+    same way and the categories mean the same thing across runs. It is not
+    part of the model, gets no gradient, and is not saved.
+
+    Args:
+        cfg        -- the run's config, for vocab_size and dim
+        table_path -- the .pt from scripts/build_concept_table.py
+        device     -- where to put it
+
+    Returns:
+        A loaded ConceptFusion in eval mode.
+    """
+    cat_cfg = dataclasses.replace(
+        cfg,
+        use_concept_injection=True,
+        concept_dim=300,
+        concept_max_span=int(os.environ.get("MYTHOS_CONCEPT_MAX_SPAN", 6)),
+        concept_sites=("e",),
+        concept_combiner="mean",
+        concept_walk="none",
+        concept_router="none",
+    )
+    fusion = ConceptFusion(cat_cfg).to(device)
+    fusion.load(table_path, tokenizer_id="gpt2")
+    fusion.eval()
+    return fusion
+
+
+@torch.no_grad()
+def categorize(fusion: ConceptFusion, x: torch.Tensor) -> dict:
+    """Per-position masks for what the real table offers at each position."""
+    _, valid = fusion.candidates(x)
+    span_end = valid[..., 1:].any(-1)
+    has = valid.any(-1)
+    T = x.shape[1]
+    pos = torch.arange(T, device=x.device).expand_as(span_end)
+    last = torch.where(span_end, pos, torch.full_like(pos, -(10**9))).cummax(dim=1).values
+    after = ~has & (pos - last <= AFTER_SPAN_WINDOW)
+    return {
+        "span_end": span_end,
+        "unigram": valid[..., 0] & ~span_end,
+        "after_span": after,
+        "none": ~has & ~after,
+    }
+
+
+@torch.no_grad()
+def evaluate_categorized(
+    model, loader_iter, device, vocab_size, amp_ctx, batches: int, fusion
+) -> dict:
+    """
+    Held-out loss, broken down by what the table injects at each position.
+
+    Per-token losses are summed with `reduction="none"` rather than averaged
+    per batch, so each category's mean is weighted by its token count and not
+    by how the categories happened to fall across microbatches.
+
+    Args:
+        model, loader_iter, device, vocab_size, amp_ctx, batches -- as evaluate()
+        fusion -- from build_category_fusion(); labels positions only
+
+    Returns:
+        {"loss", "tokens", "categories": {name: {"loss", "tokens"}}}
+    """
+    was_training = model.training
+    model.eval()
+    sums = {c: 0.0 for c in CATEGORIES}
+    counts = {c: 0 for c in CATEGORIES}
+    total, n_tok = 0.0, 0
+    for _ in range(batches):
+        x, y = next(loader_iter)
+        x = x.to(device, non_blocking=True)
+        y = y.to(device, non_blocking=True)
+        with amp_ctx:
+            logits = model(x)
+        loss = nn.functional.cross_entropy(
+            logits.float().view(-1, vocab_size), y.view(-1), reduction="none"
+        ).view_as(y)
+        total += loss.sum().item()
+        n_tok += y.numel()
+        for name, mask in categorize(fusion, x).items():
+            sums[name] += loss[mask].sum().item()
+            counts[name] += int(mask.sum())
+    if was_training:
+        model.train()
+    return {
+        "loss": total / max(1, n_tok),
+        "tokens": n_tok,
+        "categories": {
+            c: {"loss": sums[c] / max(1, counts[c]), "tokens": counts[c]}
+            for c in CATEGORIES
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Held-out loss
 # ---------------------------------------------------------------------------
 
@@ -147,6 +324,91 @@ def evaluate(model, loader_iter, device, vocab_size, amp_ctx, batches: int) -> f
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+
+def score_checkpoint(
+    ckpt_path: str,
+    table_path: str,
+    batches: int = 64,
+    micro_batch: int = 8,
+    seq_len: int = 1024,
+    dataset_subset: str = "sample-10BT",
+) -> dict:
+    """
+    Re-score a finished checkpoint on a fixed slice of the held-out shard.
+
+    This exists because a run's own final eval is not comparable across runs.
+    The in-run eval iterator walks forward through the held-out stream so that
+    successive evals see fresh tokens, which means two runs that stopped at
+    different step counts scored their final eval at different positions in
+    the stream. For an A/B the two arms have to be asked the same questions,
+    so this builds a FRESH loader and always scores the first `batches`
+    microbatches of shard 1.
+
+    The model is rebuilt from the config stored in the checkpoint, not from
+    `mythos_300m()`, so a concept arm and a control are each reconstructed as
+    the thing that was actually trained.
+
+    Args:
+        ckpt_path      -- a .pt written by save_checkpoint
+        table_path     -- real concept table, used to label positions for
+                          every checkpoint including controls
+        batches        -- microbatches to score
+        micro_batch    -- sequences per forward
+        seq_len        -- must match training
+        dataset_subset -- FineWeb-Edu subset
+
+    Returns:
+        {"loss", "tokens", "categories": ...} plus "step" and "concept".
+    """
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    cfg = blob["cfg"]
+    model = OpenMythos(cfg).to(device)
+    model.load_state_dict(blob["model"], strict=True)
+    if getattr(cfg, "use_concept_injection", False):
+        # The arm's own table has to be reloaded: it is a buffer, and
+        # save_checkpoint does not carry 336MB of frozen lookup into every
+        # checkpoint.
+        model.load_concept_table(table_path, tokenizer_id="gpt2")
+    model.eval()
+
+    bf16_ok = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    amp_ctx = (
+        torch.amp.autocast(
+            device_type="cuda",
+            dtype=torch.bfloat16 if bf16_ok else torch.float16,
+        )
+        if device == "cuda"
+        else nullcontext()
+    )
+
+    encoding = MythosTokenizer("gpt2")
+    eval_ds = FineWebEduDataset(encoding, seq_len, dataset_subset, 1, 2)
+    loader = DataLoader(eval_ds, batch_size=micro_batch, num_workers=2, pin_memory=True)
+    fusion = build_category_fusion(cfg, table_path, device)
+    out = evaluate_categorized(
+        model, iter(loader), device, cfg.vocab_size, amp_ctx, batches, fusion
+    )
+    out["step"] = blob.get("step")
+    out["concept"] = (
+        None
+        if not getattr(cfg, "use_concept_injection", False)
+        else {
+            "sites": list(cfg.concept_sites),
+            "combiner": cfg.concept_combiner,
+            "router": cfg.concept_router,
+            "walk": cfg.concept_walk,
+        }
+    )
+    logger.success(
+        f"{os.path.basename(ckpt_path)} @ step {out['step']}: "
+        f"loss {out['loss']:.4f} over {out['tokens']:,} tokens | "
+        + " | ".join(
+            f"{c} {out['categories'][c]['loss']:.4f}" for c in CATEGORIES
+        )
+    )
+    return out
 
 
 def main(on_checkpoint=None):
@@ -219,6 +481,12 @@ def main(on_checkpoint=None):
     # gap between heartbeats, which is a checkpoint save to a network volume
     # or an eval pass, not a training step -- so minutes, not seconds.
     stall_minutes = float(os.environ.get("MYTHOS_STALL_MINUTES", 20.0))
+    # Seeded so that a concept arm and its control start from bit-identical
+    # base weights. The baseline run of 2026-11-11 predates this and was
+    # unseeded, so it is not reproducible; that is why the comparison leans on
+    # the within-run category breakdown and not only on the run-to-run delta.
+    seed = int(os.environ.get("MYTHOS_SEED", 0))
+    concept_table = os.environ.get("MYTHOS_CONCEPT_TABLE", "")
 
     total_steps = max(1, target_tokens // global_batch_tok)
     warmup_steps = max(100, int(0.02 * total_steps))
@@ -263,9 +531,51 @@ def main(on_checkpoint=None):
         else nullcontext()
     )
 
+    # The control's weights, always built first and from the same seed, so the
+    # concept arm is the control plus the channel rather than a different draw
+    # from the initializer. Seeding alone would not do it: ConceptFusion is
+    # constructed partway through __init__ and shifts the RNG stream for every
+    # module after it, so the shared weights have to be copied in, not
+    # re-drawn. At concept_gate_init=0 the arm is then bit-identical to the
+    # control at step 0 and can only diverge by learning to open its gate.
+    torch.manual_seed(seed)
     model = OpenMythos(cfg)
+    overrides = concept_overrides_from_env()
+    if overrides is not None:
+        cfg = dataclasses.replace(cfg, **overrides)
+        torch.manual_seed(seed)
+        arm = OpenMythos(cfg)
+        missing, unexpected = arm.load_state_dict(model.state_dict(), strict=False)
+        stray = [k for k in missing if not k.startswith("concept.")]
+        if unexpected or stray:
+            raise RuntimeError(
+                f"base weights did not transfer to the concept arm: "
+                f"unexpected={unexpected} missing={stray}"
+            )
+        model = arm
+        logger.info(
+            f"Concept channel ON: sites={cfg.concept_sites} "
+            f"combiner={cfg.concept_combiner!r} gate_init={cfg.concept_gate_init} "
+            f"router={cfg.concept_router!r} walk={cfg.concept_walk!r}"
+        )
+
     active_per_tok = active_params_per_token(model, cfg)
     model = model.to(device)
+
+    if overrides is not None:
+        # After .to(device): load() rebuilds buffers on the device the table
+        # already sits on, so loading first would put 336MB of table on the
+        # CPU and then move it.
+        summary_load = model.load_concept_table(concept_table, tokenizer_id="gpt2")
+        n_concept = sum(p.numel() for n, p in model.named_parameters() if n.startswith("concept."))
+        logger.info(
+            f"Concept table loaded: {summary_load.get('unigram_rows'):,} unigram rows, "
+            f"spans={summary_load.get('spans')} | {n_concept:,} concept parameters"
+        )
+        if n_concept == 0:
+            raise RuntimeError(
+                "concept channel requested but the model has no concept parameters"
+            )
 
     n_params = sum(p.numel() for p in model.parameters())
     gflops_per_tok = 6 * active_per_tok / 1e9
@@ -468,12 +778,59 @@ def main(on_checkpoint=None):
         checkpoint(step)
 
     watchdog.beat()
-    final = evaluate(model, eval_iter, device, cfg.vocab_size, amp_ctx, eval_batches)
+    # The final eval is scored over 4x the periodic batches and, when a table
+    # is available, broken down by category. The periodic evals stay cheap and
+    # uncategorized -- they exist to watch the curve, not to decide anything.
+    # MYTHOS_CATEGORY_TABLE lets a control run label its positions with the
+    # real table without training on it, which is what makes the control's
+    # per-category numbers comparable to the arm's.
+    cat_table = os.environ.get("MYTHOS_CATEGORY_TABLE", "") or concept_table
+    final_detail = None
+    if cat_table:
+        try:
+            fusion = build_category_fusion(mythos_300m(), cat_table, device)
+            final_detail = evaluate_categorized(
+                model, eval_iter, device, cfg.vocab_size, amp_ctx,
+                eval_batches * 4, fusion,
+            )
+            del fusion
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as exc:
+            # A failure to label positions must not cost the run its loss
+            # number, which is the thing it was rented to produce.
+            logger.warning(f"Categorized eval failed, falling back to plain: {exc}")
+            final_detail = None
+    if final_detail is not None:
+        final = final_detail["loss"]
+    else:
+        final = evaluate(model, eval_iter, device, cfg.vocab_size, amp_ctx, eval_batches)
     logger.success(
         f"Stopped: {stop_reason}. step {step}/{total_steps}, "
         f"{step * global_batch_tok / 1e9:.3f}B tokens, eval loss {final:.4f} "
         f"(ppl {torch.tensor(final).exp():.2f}), {budget.summary()}"
     )
+    if overrides is not None:
+        logger.success(
+            "Concept gates at exit (started at "
+            f"{cfg.concept_gate_init}): "
+            + " | ".join(
+                f"{n.removeprefix('concept.')} mean "
+                f"{p.detach().float().mean():+.4f} absmax "
+                f"{p.detach().float().abs().max():.4f}"
+                for n, p in model.named_parameters()
+                if n.startswith("concept.") and "gate" in n
+            )
+        )
+    if final_detail is not None:
+        logger.success(
+            "Eval by what the table injects at the position: "
+            + " | ".join(
+                f"{c} {final_detail['categories'][c]['loss']:.4f} "
+                f"({final_detail['categories'][c]['tokens']:,} tok)"
+                for c in CATEGORIES
+            )
+        )
 
     watchdog.stop()
 
@@ -503,6 +860,45 @@ def main(on_checkpoint=None):
         "grad_accum": grad_accum,
         "target_tokens": target_tokens,
         "total_steps": total_steps,
+        "seed": seed,
+        "eval_tokens": (final_detail or {}).get("tokens"),
+        "eval_categories": (final_detail or {}).get("categories"),
+        "concept": (
+            None
+            if overrides is None
+            else {
+                "table": os.path.basename(concept_table),
+                "sites": list(cfg.concept_sites),
+                "combiner": cfg.concept_combiner,
+                "gate_init": cfg.concept_gate_init,
+                "max_span": cfg.concept_max_span,
+                "walk": cfg.concept_walk,
+                "router": cfg.concept_router,
+                "router_paths": list(cfg.concept_router_paths),
+                "router_mode": cfg.concept_router_mode,
+                "router_gate_init": cfg.concept_router_gate_init,
+                "router_mem_gate_init": cfg.concept_router_mem_gate_init,
+                "params": sum(
+                    p.numel()
+                    for n, p in model.named_parameters()
+                    if n.startswith("concept.")
+                ),
+                # Whether the gates moved is what makes a null result
+                # readable. Every gate starts at concept_gate_init (zero
+                # unless asked otherwise) and the delta behind it is scaled by
+                # the gate, so a gate still at its starting value means the
+                # channel was never used and the run says nothing about
+                # ConceptNet -- as opposed to saying ConceptNet does not help.
+                "gates": {
+                    name.removeprefix("concept."): {
+                        "mean": float(param.detach().float().mean()),
+                        "absmax": float(param.detach().float().abs().max()),
+                    }
+                    for name, param in model.named_parameters()
+                    if name.startswith("concept.") and "gate" in name
+                },
+            }
+        ),
     }
 
     # Write the summary next to the checkpoints and commit it. The container's

@@ -207,10 +207,18 @@ image = (
 
 ckpt_vol = modal.Volume.from_name("openmythos-300m-ckpts", create_if_missing=True)
 cache_vol = modal.Volume.from_name("openmythos-hf-cache", create_if_missing=True)
+# ConceptNet/Numberbatch tables, uploaded once with
+#   modal volume put openmythos-concept-data data/concept_table_gpt2.pt
+# They are CC-BY-SA 4.0 and are deliberately NOT baked into the image, which
+# would redistribute them; this volume is private to the workspace.
+concept_vol = modal.Volume.from_name("openmythos-concept-data", create_if_missing=True)
 
 app = modal.App("openmythos-300m")
 
-VOLUMES = {"/ckpts": ckpt_vol, "/cache": cache_vol}
+VOLUMES = {"/ckpts": ckpt_vol, "/cache": cache_vol, "/concept": concept_vol}
+
+# Path of the real table inside the container, once the volume is mounted.
+CONCEPT_TABLE = "/concept/concept_table_gpt2.pt"
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +227,8 @@ VOLUMES = {"/ckpts": ckpt_vol, "/cache": cache_vol}
 
 
 def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
-         ckpt_dir: str, on_checkpoint=None, stall_minutes: float = 20.0) -> dict:
+         ckpt_dir: str, on_checkpoint=None, stall_minutes: float = 20.0,
+         concept: dict | None = None, seed: int = 0) -> dict:
     """
     Import the training script and run it with the budget wired in.
 
@@ -239,6 +248,14 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
                          make checkpoints survive a killed container
         stall_minutes -- idle time the training loop's watchdog treats as a
                          hang, after which it exits rather than keep billing
+        concept       -- None leaves the ConceptNet channel off. A dict turns
+                         it on: keys sites, combiner, gate_init, max_span,
+                         walk, router, router_paths, router_mode,
+                         router_gate_init, router_mem_gate_init, any of which
+                         may be omitted to take the script's default.
+        seed          -- base-weight seed. An arm and its control must share
+                         it, or they differ by their initialization as well as
+                         by the channel.
 
     Returns:
         The training script's summary dict.
@@ -253,6 +270,18 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
     os.environ["MYTHOS_MICRO_BATCH"] = str(micro_batch)
     os.environ["MYTHOS_CKPT_DIR"] = ckpt_dir
     os.environ["MYTHOS_STALL_MINUTES"] = str(stall_minutes)
+    os.environ["MYTHOS_SEED"] = str(seed)
+
+    # The real table always labels eval positions, for the control too, so the
+    # two arms' category numbers mean the same thing. Setting the channel on
+    # is a separate variable.
+    os.environ["MYTHOS_CATEGORY_TABLE"] = CONCEPT_TABLE
+    if concept is not None:
+        os.environ["MYTHOS_CONCEPT_TABLE"] = CONCEPT_TABLE
+        for key, value in concept.items():
+            os.environ[f"MYTHOS_CONCEPT_{key.upper()}"] = str(value)
+    else:
+        os.environ.pop("MYTHOS_CONCEPT_TABLE", None)
 
     sys.path.insert(0, "/root/training")
     spec = importlib.util.spec_from_file_location(
@@ -356,7 +385,10 @@ def measure(gpu_name: str = GPU, minutes: float = 6.0) -> dict:
               timeout=TIMEOUT_HOURS * 60 * 60, retries=0)
 def train(gpu_name: str = GPU, hours: float | None = None,
           target_tokens: int = TARGET_TOKENS,
-          budget: float = CREDIT_BUDGET) -> dict:
+          budget: float = CREDIT_BUDGET,
+          run: str = "", concept: str = "", sites: str = "e",
+          combiner: str = "mean", gate_init: float = 0.0,
+          router: str = "none", seed: int = 0) -> dict:
     """
     One leg of the real run. Resumes from `/ckpts` if an earlier leg left anything.
 
@@ -384,19 +416,50 @@ def train(gpu_name: str = GPU, hours: float | None = None,
                          budget affords, capped just under the timeout
         target_tokens -- token budget for the WHOLE run, not this leg
         budget        -- dollars this leg may spend
+        run           -- subdirectory of /ckpts to train in. An A/B MUST set
+                         this: `_list_ckpts` resumes from the newest
+                         checkpoint in its directory, so a second arm pointed
+                         at the bare /ckpts would resume from the first arm's
+                         weights instead of starting its own run.
+        concept       -- "" leaves the ConceptNet channel off; any other value
+                         ("on" reads clearest) turns it on
+        sites         -- comma-separated subset of embed,e,attn
+        combiner      -- mean | attend | cross
+        gate_init     -- starting value of the per-site gates. At 0 the arm is
+                         bit-identical to its control at step 0 and has to
+                         learn to open the gate, which is the conservative
+                         test; a small positive value buys the layers behind
+                         the gate some early gradient.
+        router        -- none | mix; needs attn in `sites` and combiner attend
+        seed          -- base-weight seed, shared with the control
 
     Returns:
         The training script's summary dict.
     """
+    import os
+
     rate, _vram, micro_batch = HARDWARE[gpu_name]
     if hours is None:
         hours = min(budget / rate, TIMEOUT_HOURS - 0.25)
+    concept_cfg = None
+    if concept:
+        concept_cfg = {
+            "sites": sites,
+            "combiner": combiner,
+            "gate_init": gate_init,
+            "router": router,
+        }
+    ckpt_dir = f"/ckpts/{run}" if run else "/ckpts"
+    if run:
+        os.makedirs(ckpt_dir, exist_ok=True)
     summary = _run(
         target_tokens=target_tokens,
         max_hours=hours,
         rate=rate,
         micro_batch=micro_batch,
-        ckpt_dir="/ckpts",
+        ckpt_dir=ckpt_dir,
+        concept=concept_cfg,
+        seed=seed,
         # Committing after every save, not just at the end, is what makes a
         # killed run recoverable: a volume write only survives the container
         # once commit() has returned.
@@ -406,13 +469,59 @@ def train(gpu_name: str = GPU, hours: float | None = None,
 
     print()
     print("=" * 72)
-    print(f"  {gpu_name} at ${rate:.2f}/h")
+    print(f"  {gpu_name} at ${rate:.2f}/h  ->  {ckpt_dir}")
     for key in ("steps", "tokens", "tok_per_sec", "tflops", "mfu",
                 "eval_loss", "hours", "stop_reason"):
         print(f"  {key:>14}: {summary[key]}")
     print(f"  {'est. spend':>14}: ${summary['hours'] * rate:.2f}")
+    if summary.get("concept"):
+        print(f"  {'concept':>14}: {summary['concept']}")
+    if summary.get("eval_categories"):
+        for name, row in summary["eval_categories"].items():
+            print(f"  {name:>14}: {row['loss']:.4f}  ({row['tokens']:,} tok)")
     print("=" * 72)
     return summary
+
+
+@app.function(image=image, gpu=GPU, volumes=VOLUMES, timeout=60 * 60, retries=0)
+def score(ckpt: str, batches: int = 64, micro_batch: int = 8) -> dict:
+    """
+    Re-score one finished checkpoint on a fixed slice of the held-out shard.
+
+    An A/B cannot be read off the two runs' own final eval numbers: the in-run
+    eval iterator walks forward through the held-out stream, so two runs that
+    ended at different steps scored different tokens. This asks both arms the
+    same questions -- always the first `batches` microbatches of shard 1 --
+    and labels every position with the real table, controls included.
+
+    Args:
+        ckpt        -- path on the volume, e.g. "step_0001907.pt" or
+                       "concept-mean-e/step_0001907.pt"
+        batches     -- microbatches to score; 64 is ~524k tokens
+        micro_batch -- sequences per forward
+
+    Returns:
+        {"loss", "tokens", "categories", "step", "concept"} plus "ckpt".
+    """
+    import importlib.util
+    import os
+    import sys
+
+    sys.path.insert(0, "/root/training")
+    spec = importlib.util.spec_from_file_location(
+        "mythos_300m_train", "/root/training/300m_fine_web_edu.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    path = os.path.join("/ckpts", ckpt.lstrip("/"))
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{path} is not on the volume")
+    out = module.score_checkpoint(
+        path, CONCEPT_TABLE, batches=batches, micro_batch=micro_batch
+    )
+    out["ckpt"] = ckpt
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -612,7 +721,10 @@ def train_long(gpu: str = GPU, hours: float = 0.0,
                target_tokens: int = 0,
                auto_target: bool = True,
                hours_per_leg: float = TIMEOUT_HOURS - 0.25,
-               max_legs: int = 12):
+               max_legs: int = 12,
+               run: str = "", concept: str = "", sites: str = "e",
+               combiner: str = "mean", gate_init: float = 0.0,
+               router: str = "none", seed: int = 0):
     """
     Train for longer than one function call allows, by chaining resumed legs.
 
@@ -650,6 +762,13 @@ def train_long(gpu: str = GPU, hours: float = 0.0,
                          the token target from it
         hours_per_leg -- wall clock per leg, kept under Modal's 24h cap
         max_legs      -- hard stop on the number of legs
+        run           -- subdirectory of /ckpts for this run's checkpoints.
+                         Required for an A/B: two arms sharing /ckpts would
+                         resume from each other.
+        concept       -- "" leaves the ConceptNet channel off, anything else
+                         turns it on
+        sites, combiner, gate_init, router, seed -- passed to `train`; see
+                         there. An arm and its control must share `seed`.
 
     Run it detached, or closing the laptop ends the chain at the current leg:
 
@@ -726,6 +845,13 @@ def train_long(gpu: str = GPU, hours: float = 0.0,
             hours=leg_hours,
             target_tokens=target_tokens,
             budget=remaining,
+            run=run,
+            concept=concept,
+            sites=sites,
+            combiner=combiner,
+            gate_init=gate_init,
+            router=router,
+            seed=seed,
         )
 
         spent += summary["hours"] * rate
@@ -771,3 +897,58 @@ def train_long(gpu: str = GPU, hours: float = 0.0,
 def main():
     """`modal run modal_300m.py` with no function named runs the real thing."""
     train.remote()
+
+
+@app.local_entrypoint()
+def compare(control: str, arm: str, gpu: str = GPU, batches: int = 64):
+    """
+    Score a control and an arm on the identical held-out slice, and diff them.
+
+    The per-category deltas are the point. The channel delivers a vector only
+    to `span_end` and `unigram` positions, so a gain concentrated there is the
+    channel doing work; a gain spread evenly across all four categories is the
+    arm's extra parameters or its gate doing something that has nothing to do
+    with ConceptNet. Prior sweeps at dim 512 showed exactly the former --
+    -0.084 nats on span_end against -0.009 on uncovered positions -- and the
+    tie-preserving shuffled control showed neither, which is what made the
+    earlier result credible.
+
+    Both checkpoints are scored in one container, sequentially, so they see
+    the same card and the same slice.
+
+        modal run modal_300m.py::compare \
+            --control step_0001907.pt --arm concept-mean-e/step_0001907.pt
+
+    Args:
+        control -- path on the volume of the no-concept checkpoint
+        arm     -- path on the volume of the concept checkpoint
+        gpu     -- card to score on; only affects speed
+        batches -- microbatches each is scored over
+    """
+    rows = []
+    for label, ckpt in (("control", control), ("arm", arm)):
+        print(f"\n--- scoring {label}: {ckpt} ---")
+        rows.append(
+            score.with_options(gpu=gpu).remote(ckpt=ckpt, batches=batches)
+        )
+    c, a = rows
+
+    print()
+    print("=" * 78)
+    print(f"  {'':12s} {'control':>10s} {'arm':>10s} {'delta':>10s} {'tokens':>12s}")
+    print(f"  {'overall':12s} {c['loss']:10.4f} {a['loss']:10.4f} "
+          f"{a['loss'] - c['loss']:+10.4f} {c['tokens']:12,}")
+    print("  " + "-" * 74)
+    for name in c["categories"]:
+        cc, aa = c["categories"][name], a["categories"][name]
+        print(f"  {name:12s} {cc['loss']:10.4f} {aa['loss']:10.4f} "
+              f"{aa['loss'] - cc['loss']:+10.4f} {cc['tokens']:12,}")
+    print("=" * 78)
+    print(f"  control: step {c['step']}, concept={c['concept']}")
+    print(f"  arm:     step {a['step']}, concept={a['concept']}")
+    print("  Negative deltas favour the arm. Read the GRADIENT across")
+    print("  categories, not any single row: an injected vector can reach")
+    print("  later positions through attention, so after_span and none are")
+    print("  not placebos.")
+    print("=" * 78)
+    return {"control": c, "arm": a}

@@ -239,3 +239,100 @@ concept path is bit-identical over a shared prefix.
 
 **Licensing:** the ConceptNet assertions are CC-BY-SA 4.0, as is any graph
 derived from them, and `.gitignore` covers `data/`. Attribution as above.
+
+## What the concept channel actually buys (93 runs, aggregated)
+
+`tests/concept_benchmark.py` has been run across five scales. Every number
+below is a mean of final held-out loss over the seeds in that sweep, against
+the baseline from the same sweep and the same seeds:
+
+| Sweep | tokens | dim | arm | Δ loss | seeds |
+|---|---|---|---|---|---|
+| results | 12M | 128 | `real-mean-e` | **−0.0415** | 3 |
+| gateinit | 12M | 128 | `real-attend-embed+e+attn` | −0.0313 | 3 |
+| scale3000 | 25M | 128 | `real-mean-e` | **−0.0378** | 3 |
+| big512 | 197M | 512 | `real-attend-embed+e+attn` | −0.0272 | 3 |
+| big512 | 197M | 512 | `real-mean-e` | −0.0233 | 3 |
+| night768 | 393M | 768 | `real-attend-embed+e+attn` | **−0.0364** | 3 |
+| billion768 | 1,044M | 768 | `real-attend-embed+e+attn` | −0.0340 | 1 |
+
+Run-to-run spread within a sweep is ±0.003 to ±0.016, so a −0.03 effect is
+several sigma at every scale, and it does **not** decay as tokens grow — the
+1B-token run is as good as the 12M one.
+
+**The control is what makes this credible.** `shuffled_tied` keeps the table's
+tie structure and the arm's parameter count but destroys which vector belongs
+to which token. At 197M tokens it bought −0.0025 against the real table's
+−0.0233. So the gain is ConceptNet's semantics, not the extra parameters, not
+the gate, and not the shuffle-invariant statistics of the table.
+
+**And it lands where it should.** Held-out loss split by what the table
+injects at the position (`big512`, seed 0):
+
+| | baseline | real-mean-e | shuffled_tied | Δ real |
+|---|---|---|---|---|
+| `span_end` | 3.9708 | 3.8870 | 3.9625 | **−0.0838** |
+| `unigram` | 4.1198 | 4.1039 | 4.1198 | −0.0159 |
+| `after_span` | 4.1436 | 4.1288 | 4.1403 | −0.0148 |
+| `none` | 4.1085 | 4.0992 | 4.1078 | −0.0093 |
+
+The channel delivers a vector to `span_end` and `unigram` positions and to no
+others, and that is where nine tenths of the gain is. A flat improvement
+across all four rows would have meant something else was responsible.
+
+**Retrieval is dead.** `--walk fixed` measured −0.0051 against `--walk none`'s
+−0.0250 at 12M tokens: adding the graph made the arm *worse*, and costs 25% of
+throughput. Under a nested gate it is a wash (−0.0226 vs −0.0250). Nothing in
+93 runs supports switching it on.
+
+**Throughput cost**, measured on CUDA at dim 512/768:
+
+| arm | tok/s vs baseline | extra params |
+|---|---|---|
+| `mean` / `e` | 97.5% | +244k |
+| `attend` / `embed+e+attn` | 90.3% | +363k |
+| `attend` + `walk fixed` | 75.2% | +482k |
+
+**What has never been measured: the router.** `concept_router="mix"` was
+unreachable until 2026-11-11 — the benchmark had no `--router` flag and
+`build_model` enumerated config fields by hand, so the seven `concept_router_*`
+fields could not arrive. There are zero router results. See
+`concept_overrides()` for the guard that now makes a dropped field a startup
+error.
+
+### Running the A/B at 300M on Modal
+
+The tables are CC-BY-SA 4.0 and must not go into the image, which would
+redistribute them. They live on a private volume, uploaded once:
+
+```bash
+modal volume create openmythos-concept-data
+modal volume put openmythos-concept-data data/concept_table_gpt2.pt /concept_table_gpt2.pt
+```
+
+Two things an A/B here has to get right, both of which the harness now
+enforces rather than trusting:
+
+- **`--run` is not optional.** Checkpoints resume from the newest file in
+  their directory, so a second arm pointed at the bare `/ckpts` resumes from
+  the first arm's weights. Each arm gets its own subdirectory.
+- **The arms share `--seed`, and the base weights are copied, not re-drawn.**
+  `ConceptFusion` is constructed partway through `__init__` and shifts the RNG
+  stream for every module after it, so seeding alone does not give two runs
+  the same base weights. The arm is built, then the control's `state_dict` is
+  loaded into it. At `--gate-init 0` the result is bit-identical to the
+  control at step 0, verified by forward pass.
+
+```bash
+modal run --detach modal_300m.py::train_long --gpu H100 --hours 3 \
+    --target-tokens 250000000 --no-auto-target \
+    --run concept-mean-e --concept on --sites e --combiner mean --seed 0
+
+modal run modal_300m.py::compare \
+    --control step_0001907.pt --arm concept-mean-e/step_0001907.pt
+```
+
+`compare` re-scores both checkpoints on the *same* fixed slice — the first 64
+microbatches of held-out shard 1 — because a run's own final eval is taken at
+whatever position its eval iterator had reached, which differs between runs
+that stopped at different steps.
