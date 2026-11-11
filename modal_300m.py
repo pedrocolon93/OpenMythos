@@ -11,7 +11,9 @@ stops costing money at that second.
 
     modal run modal_300m.py::survey             # ~$1, 10 min: which GPU to rent
     modal run modal_300m.py::calibrate          # ~$0.25: how many tokens fit
-    modal run --detach modal_300m.py::train     # the real run
+    modal run --detach modal_300m.py::train     # the real run, one call
+    modal run --detach modal_300m.py::train_long \
+        --gpu L4 --budget 26 --target-tokens 900000000
 
 Run `survey` before deciding the hardware and `calibrate` before deciding the
 token budget. Neither is ceremony:
@@ -28,6 +30,12 @@ token budget. Neither is ceremony:
     so must be fixed before the run starts. Size it from a guessed MFU and
     the run either stops with its learning rate halfway down the cosine, or
     finishes hours early with credit unspent.
+
+`train` is one function call and so is capped at Modal's 24h function limit.
+`train_long` chains resumed calls over the same checkpoint volume, which is
+how a run outlasts that cap — needed to spend a budget on a cheap card, since
+$26 of L4 at $0.80/h is 32h and does not fit in one call. It is also what
+makes a dead leg survivable: the next one resumes instead of starting over.
 
 `--detach` on the real run matters: without it, closing the laptop kills the
 app. Watch it with `modal app logs <app-id>` (printed on launch) or at
@@ -225,19 +233,46 @@ def measure(gpu_name: str = GPU, minutes: float = 6.0) -> dict:
 
 @app.function(image=image, gpu=GPU, volumes=VOLUMES,
               timeout=TIMEOUT_HOURS * 60 * 60)
-def train() -> dict:
+def train(gpu_name: str = GPU, hours: float | None = None,
+          target_tokens: int = TARGET_TOKENS,
+          budget: float = CREDIT_BUDGET) -> dict:
     """
-    The real run. Resumes from `/ckpts` if an earlier container left anything.
+    One leg of the real run. Resumes from `/ckpts` if an earlier leg left anything.
 
     Stops on whichever comes first: the token target, the wall-clock budget,
     or Modal's function timeout. The first two write a checkpoint on the way
     out; the third does not, which is why the budget is set below the timeout
     and why the script checkpoints every 500 steps.
+
+    Every argument has a module-level default, so `train.remote()` is still
+    the one-shot run. They exist because a longer run must not require editing
+    this file: `train_long` drives several legs through here, and the GPU and
+    the timeout it needs are per-call, applied with `.with_options()` at the
+    call site rather than baked into the decorator above.
+
+    `target_tokens` sets the cosine schedule, so every leg of one run must be
+    given the same value. Passing a different one to a resumed leg does not
+    extend the run, it rescales the learning-rate curve underneath a model
+    halfway along the old one.
+
+    Args:
+        gpu_name      -- key into HARDWARE; must match the card actually
+                         attached by the decorator or `.with_options(gpu=)`,
+                         since it is what the spend figures are priced from
+        hours         -- wall clock for this leg; None means as much as the
+                         budget affords, capped just under the timeout
+        target_tokens -- token budget for the WHOLE run, not this leg
+        budget        -- dollars this leg may spend
+
+    Returns:
+        The training script's summary dict.
     """
-    rate, micro_batch = HARDWARE[GPU]
+    rate, micro_batch = HARDWARE[gpu_name]
+    if hours is None:
+        hours = min(budget / rate, TIMEOUT_HOURS - 0.25)
     summary = _run(
-        target_tokens=TARGET_TOKENS,
-        max_hours=min(CREDIT_BUDGET / rate, TIMEOUT_HOURS - 0.25),
+        target_tokens=target_tokens,
+        max_hours=hours,
         rate=rate,
         micro_batch=micro_batch,
         ckpt_dir="/ckpts",
@@ -246,7 +281,7 @@ def train() -> dict:
 
     print()
     print("=" * 72)
-    print(f"  {GPU} at ${rate:.2f}/h")
+    print(f"  {gpu_name} at ${rate:.2f}/h")
     for key in ("steps", "tokens", "tok_per_sec", "tflops", "mfu",
                 "eval_loss", "hours", "stop_reason"):
         print(f"  {key:>14}: {summary[key]}")
@@ -344,6 +379,124 @@ def calibrate(minutes: float = 6.0):
     print()
     print(f"  Set TARGET_TOKENS = {target:_}")
     print("=" * 72)
+
+
+@app.local_entrypoint()
+def train_long(gpu: str = GPU, budget: float = CREDIT_BUDGET,
+               target_tokens: int = TARGET_TOKENS,
+               hours_per_leg: float = TIMEOUT_HOURS - 0.25,
+               max_legs: int = 12):
+    """
+    Train for longer than one function call allows, by chaining resumed legs.
+
+    Modal caps a single function at 24h, which is a cap on one call, not on a
+    run: `train` already resumes from `/ckpts`, so a run longer than the cap
+    is a sequence of legs over the same volume. Each leg trains until its own
+    wall clock runs out, checkpoints on the way out, and the next one picks up
+    at that step.
+
+    What actually limits the run is money, not the cap. The whole credit is
+    $30, so at the A100-80GB's $2.50/h the chain ends after ~10h whether it
+    is one leg or five. Chaining buys two things that matter anyway: a run
+    that survives a leg dying (the next leg resumes instead of starting over),
+    and the ability to spend a budget larger than 24h affords on a cheap card
+    — $26 of L4 at $0.80/h is 32h, which does not fit in one call.
+
+    Every leg is given the same `target_tokens`, so the cosine schedule is one
+    curve across the whole chain rather than being restarted per leg.
+
+    The loop stops on the first of: the token target reached, the budget spent,
+    `max_legs` legs, or a leg that made no progress. That last guard is the
+    important one — without it a leg that dies on startup would be retried
+    until the budget was gone, paying for container boots.
+
+    Args:
+        gpu           -- key into HARDWARE; the card every leg rents
+        budget        -- dollars for the whole chain, not per leg
+        target_tokens -- token target for the whole run; sets the schedule
+        hours_per_leg -- wall clock per leg, kept under Modal's 24h cap
+        max_legs      -- hard stop on the number of legs
+
+    Run it detached, or closing the laptop ends the chain at the current leg:
+
+        modal run --detach modal_300m.py::train_long --budget 26 --gpu L4
+    """
+    if gpu not in HARDWARE:
+        print(f"  {gpu}: not in HARDWARE ({', '.join(HARDWARE)})")
+        return
+
+    rate, _ = HARDWARE[gpu]
+    hours_per_leg = min(hours_per_leg, TIMEOUT_HOURS - 0.25)
+
+    print("=" * 78)
+    print(f"  Chaining up to {max_legs} legs of <={hours_per_leg:.2f}h on {gpu} "
+          f"at ${rate:.2f}/h")
+    print(f"  Budget ${budget:.2f} = {budget / rate:.1f}h; "
+          f"target {target_tokens / 1e9:.2f}B tokens")
+    print("=" * 78)
+
+    spent = 0.0
+    last_steps = -1
+    summary = None
+
+    for leg in range(1, max_legs + 1):
+        remaining = budget - spent
+        # Under a tenth of an hour of credit left buys a container boot and
+        # little else, so stop rather than pay to start one.
+        if remaining <= rate * 0.1:
+            print(f"\n  Budget spent (${spent:.2f} of ${budget:.2f}). Stopping.")
+            break
+
+        leg_hours = min(hours_per_leg, remaining / rate)
+        print(f"\n--- leg {leg}/{max_legs}: {leg_hours:.2f}h, "
+              f"${remaining:.2f} left ---")
+
+        summary = train.with_options(
+            gpu=gpu, timeout=int((leg_hours + 0.5) * 3600),
+        ).remote(
+            gpu_name=gpu,
+            hours=leg_hours,
+            target_tokens=target_tokens,
+            budget=remaining,
+        )
+
+        spent += summary["hours"] * rate
+        print(f"  leg {leg}: step {summary['steps']:,}, "
+              f"{summary['tokens'] / 1e9:.3f}B tokens, "
+              f"eval loss {summary['eval_loss']:.4f}, "
+              f"${spent:.2f} spent of ${budget:.2f}")
+
+        if summary["stop_reason"].startswith("reached the token target"):
+            print(f"\n  Hit the token target at step {summary['steps']:,}.")
+            break
+
+        # A leg that resumed and advanced nothing will not advance on a retry
+        # either; paying for more container boots to find out is the one
+        # failure mode of a chain that a single call does not have.
+        if summary["steps"] <= last_steps:
+            print(f"\n  Leg {leg} made no progress (step {summary['steps']:,} "
+                  f"<= {last_steps:,}). Stopping rather than retrying.")
+            break
+        last_steps = summary["steps"]
+
+    if summary is None:
+        print("\n  Nothing ran.")
+        return
+
+    print()
+    print("=" * 78)
+    print(f"  {gpu} at ${rate:.2f}/h, {spent:.2f} spent of ${budget:.2f}")
+    for key in ("steps", "tokens", "tok_per_sec", "tflops", "mfu",
+                "eval_loss", "stop_reason"):
+        print(f"  {key:>14}: {summary[key]}")
+    done = summary["tokens"] / max(target_tokens, 1)
+    print(f"  {'of target':>14}: {100 * done:.1f}%")
+    print(f"  {'vs Chinchilla':>14}: "
+          f"{summary['tokens'] / CHINCHILLA_TOKENS * 100:.1f}% of {CHINCHILLA_TOKENS / 1e9:.1f}B")
+    print("=" * 78)
+    print("  Pull the checkpoint down with:")
+    print("    modal volume ls openmythos-300m-ckpts")
+    print("    modal volume get openmythos-300m-ckpts <file>")
 
 
 @app.local_entrypoint()
