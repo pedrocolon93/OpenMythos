@@ -363,6 +363,12 @@ def main(on_checkpoint=None):
     step = start_step
     last_saved = start_step
     t0 = time.perf_counter()
+    # The step the current throughput window opened at. Eval and checkpoint
+    # both reset t0 mid-window, so the window is not always log_every steps
+    # long; dividing by log_every regardless reported 2x high after every eval.
+    # Seeded from start_step, not 0, or a resumed leg's first window would be
+    # charged every step of every previous leg.
+    step_at_t0 = start_step
     stop_reason = "reached the token target"
     rates: list[float] = []
     # Throughput is sampled per step rather than per log interval. It used to
@@ -422,7 +428,8 @@ def main(on_checkpoint=None):
 
         if step % log_every == 0:
             dt = time.perf_counter() - t0
-            tok_per_sec = global_batch_tok * log_every / dt
+            steps_in_window = step - step_at_t0
+            tok_per_sec = global_batch_tok * steps_in_window / dt
             rates.append(tok_per_sec)
             mfu = ""
             if peak is not None:
@@ -435,6 +442,7 @@ def main(on_checkpoint=None):
                 f"| {step * global_batch_tok / 1e9:.3f}B tokens | {budget.summary()}"
             )
             t0 = time.perf_counter()
+            step_at_t0 = step
 
         if step % eval_every == 0:
             watchdog.beat()
@@ -446,11 +454,13 @@ def main(on_checkpoint=None):
                 f"| eval ppl {torch.tensor(eval_loss).exp():.2f}"
             )
             t0 = time.perf_counter()  # don't bill eval time to training throughput
+            step_at_t0 = step
 
         if step % ckpt_every == 0:
             checkpoint(step)
             last_saved = step
             t0 = time.perf_counter()
+            step_at_t0 = step
 
     if step != last_saved:
         # Without this the tokens since the last periodic save are lost, which

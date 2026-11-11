@@ -240,7 +240,8 @@ removed 2,048 Python-loop iterations and their device syncs per forward, and
 what remains at 6% is a different limit — the architecture's own memory
 traffic, eight loop iterations deep, at a microbatch the card can hold. The
 honest reading is that the loop was *a* bottleneck, not *the* bottleneck, and
-the next one is activation memory.
+the next one is activation memory — and behind that, as the first full run
+showed, the dataloader. See "The first real run" below.
 
 ### Two measurement traps, both hit
 
@@ -306,6 +307,70 @@ Confirmed on the same run: bf16 autocast is live (`AMP dtype: torch.bfloat16`
 on an A10, which is Ampere and so has bf16, which is why no `GradScaler` is
 needed anywhere), and the parameter accounting matches the variant exactly —
 304,494,530 stored, 394,144,784 touched per token at T=8 with 4 of 64 experts.
+
+## The first real run (H100, 2026-11-11)
+
+250M tokens on one H100, start to finish: **1,907 steps, 2.05 hours, $8.10**
+of an $11.85 budget. It stopped because it reached the token target, not
+because it ran out of money or clock.
+
+| | |
+|---|---|
+| eval loss | **3.9422** (ppl 51.53), from 8.75 at step 20 |
+| throughput | 32,424 tok/s sustained |
+| MFU | 7.8% (76.7 TFLOP/s of 989) |
+| grad norm | 0.30–0.57 the whole way, no clipping events |
+| tokens | 249,954,304 — 4.1% of Chinchilla-optimal for 304M |
+
+The eval curve, every 250 steps: 5.33, 4.76, 4.59, 4.34, 4.10, 4.04, 3.97,
+3.94. Still falling at the end, as 4% of Chinchilla should be. The checkpoint
+loads on CPU with `strict=True`, has no non-finite tensor, and completes
+"The process of photosynthesis allows plants to" with topical, grammatical
+English — which at 0.8 tokens per parameter is about the most that can be
+asked of it.
+
+**The five-minute probe underestimated the real run by 23%** — 26,432 tok/s
+predicted against 32,424 delivered. A probe pays fixed startup costs (cuBLAS
+autotuning, allocator growth, the first stream reads) across far fewer steps,
+so it is biased low. Biased low is the safe direction for a budget estimate:
+the run finished early and under cost rather than being cut off mid-cosine.
+
+### Throughput is input-bound, not just memory-bound
+
+Per-interval throughput was **53,000 tok/s at step 120** and decayed to a flat
+**32,000** by step 620, where it stayed for the remaining 1,300 steps. The
+same card, the same microbatch, the same kernels — so the plateau is not what
+the GPU can do, it is what the GPU was fed. At 53k tok/s the MFU would have
+been 12.7%.
+
+The prime suspect is one line of log noise:
+
+```
+Too many dataloader workers: 4 (max is dataset.num_shards=2).
+Stopping 2 dataloader workers.
+```
+
+Splitting `sample-10BT` into 2 shards — shard 0 train, shard 1 eval — caps the
+dataloader at **two** workers, so two processes do all the HTTP streaming and
+all the GPT-2 tokenization for a card consuming 131,072 tokens per step. The
+early 53k is consistent with a prefetch buffer built during model init and
+first-step warmup; the 32k plateau is consistent with the steady-state rate
+those two workers can sustain. Sharding the training stream more finely and
+raising `num_workers` is the cheap experiment, and it is testable in a
+five-minute probe before any paid run.
+
+So the MFU story has two layers, and the earlier section named only one.
+Activation memory sets the microbatch; the input pipeline then keeps the card
+from using even the microbatch it has. Neither is the MoE dispatch loop.
+
+### One logging artifact, recorded so it is not mistaken for a result
+
+Two intervals report ~65,000 tok/s (steps 1260 and 1760) — exactly 2× the
+plateau. `eval_every` is 250 and `log_every` is 20, so an eval lands halfway
+through a logging interval and resets `t0`; the next line then divides 20
+steps' worth of tokens by 10 steps' worth of elapsed time. The summary's
+`tok_per_sec` is sampled per step and is unaffected, but the log line reads
+2× high in exactly those two places.
 
 ## Budget mechanics
 
