@@ -83,19 +83,42 @@ import modal
 # modal.com/pricing on 2026-10-18 and the A10's re-checked 2026-11-11; if one
 # is stale the only effect is that the logged spend drifts from the invoice.
 #
-# The microbatch figures are inferred from that arithmetic, not measured on
-# CUDA. If one OOMs, halve it: `grad_accum` is derived as
+# The microbatch column is now derived from a measurement rather than from
+# that arithmetic, because the arithmetic was wrong. An A10 run at microbatch
+# 4 OOM'd on its first step on 2026-11-11, having allocated 21.57GiB of the
+# 22.06GiB the card actually exposes (24GB nominal, ~2GB kept by the driver).
+# Backing the fixed cost out of that:
+#
+#     fp32 weights + grads + Adam m,v   304.5M x 4 x 4B  =  4.87 GB
+#     activations at microbatch 4                        = 16.70 GB
+#     ---------------------------------------------------------------
+#     per 1024-token sequence                            =  4.17 GB
+#
+# 4.17GB of activations for ONE sequence of a 300M model is the architecture
+# showing up in the memory bill: eight retained loop iterations, each with its
+# own MLA and MoE activations, plus the batched dispatch's padded
+# (n_experts, capacity, dim) buffer. The 11.7x dispatch speedup buys part of
+# its speed with memory -- the masked loop it replaced never materialized that
+# buffer.
+#
+# Each row below is the largest microbatch that fits in 88% of the card, the
+# remaining 12% covering fragmentation and the cross_entropy logits spike
+# (which is where the A10 actually died). The old table would have OOM'd the
+# A100-40GB too, at 38.3GB of 39.5.
+#
+# If a row still OOMs, halve it: `grad_accum` is derived as
 # 131_072 // (micro_batch * seq_len), so tokens per step stay at 131,072 and
-# the cosine schedule is unchanged by the halving. Throughput drops somewhat;
-# nothing about the run's shape does.
+# the cosine schedule is untouched. Throughput drops -- microbatch 2 means 64
+# sequential microbatches per step instead of 32 -- but the run's shape does
+# not.
 HARDWARE = {
-    #              $/h   GB  microbatch
-    "H100":      (3.95,  80, 16),
-    "A100-80GB": (2.50,  80, 16),
-    "A100-40GB": (2.10,  40, 8),
-    "L40S":      (1.95,  48, 8),
-    "A10":       (1.10,  24, 4),
-    "L4":        (0.80,  24, 4),
+    #              $/h   GB  microbatch (est. GB used)
+    "H100":      (3.95,  80, 12),   # 55.0
+    "A100-80GB": (2.50,  80, 12),   # 55.0
+    "L40S":      (1.95,  48, 8),    # 38.3
+    "A100-40GB": (2.10,  40, 6),    # 29.9
+    "A10":       (1.10,  24, 2),    # 13.2  <- measured: 4 does not fit
+    "L4":        (0.80,  24, 2),    # 13.2
 }
 
 # What `train` rents. Change this to whatever `survey` ranks first.
@@ -170,6 +193,12 @@ image = (
             "HF_HUB_ENABLE_HF_TRANSFER": "1",
             "HF_HOME": "/cache/hf",
             "TOKENIZERS_PARALLELISM": "false",
+            # Suggested by the A10 OOM itself. This model allocates a few
+            # large short-lived buffers per loop iteration (the padded expert
+            # dispatch among them), which is the pattern that fragments a
+            # caching allocator; expandable segments let it give the space
+            # back instead of stranding it.
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         }
     )
     .add_local_python_source("open_mythos")

@@ -214,11 +214,72 @@ strictly cheaper. Where the per-second billing does pay is the thing the single
 local GPU cannot do at all: ten paired runs at once, on the Starter plan's 10
 GPU concurrency, each stopping and billing nothing the second it finishes.
 
+## What the memory actually costs (measured on CUDA, 2026-11-11)
+
+The first run on real hardware OOM'd before its first optimizer step, which
+settled a question the MPS measurements could not: this model is limited by
+activation memory well before it is limited by arithmetic.
+
+An A10 at microbatch 4 allocated **21.57 GiB of the 22.06 GiB the card
+exposes** (24 GB nominal; the driver keeps about 2 GB) and died asking for 394
+MiB more, inside `cross_entropy`. Backing out the fixed cost:
+
+| Term | Size |
+|---|---|
+| fp32 weights + grads + Adam `m`,`v` (304.5M × 4 × 4B) | 4.87 GB |
+| activations at microbatch 4 | 16.70 GB |
+| **per 1024-token sequence** | **4.17 GB** |
+
+4.17 GB of activations for *one* sequence of a 300M model is the architecture
+appearing in the memory bill: eight retained loop iterations, each holding its
+own MLA and MoE activations, plus the batched dispatch's padded
+`(n_experts, capacity, dim)` buffer. **Part of the 11.7× dispatch speedup is
+bought with memory** — the masked loop it replaced never materialized that
+buffer. That is a trade worth remembering before the fix is called free.
+
+The corrected microbatch per card, each the largest that fits in 88% of the
+card (the remaining 12% covering fragmentation and the logits spike that
+actually killed the A10):
+
+| GPU | Usable | Microbatch | Est. used |
+|---|---|---|---|
+| H100 / A100-80GB | 79.2 GB | 12 | 55.0 GB |
+| L40S | 44.5 GB | 8 | 38.3 GB |
+| A100-40GB | 39.5 GB | 6 | 29.9 GB |
+| A10 / L4 | 22.1 GB | 2 | 13.2 GB |
+
+The previous table's figures (16 for the 80 GB cards, 8 for the A100-40GB, 4
+for the A10) were arithmetic, not measurement, and two of those rows would
+have OOM'd. Halving a microbatch is safe for the *run*, if not for its speed:
+`grad_accum` is `131_072 // (micro_batch * seq_len)`, so tokens per step stay
+at 131,072 and the cosine schedule is untouched. It does mean more sequential
+microbatches per step — 64 rather than 32 on an A10 — so throughput pays for
+it.
+
+Confirmed on the same run: bf16 autocast is live (`AMP dtype: torch.bfloat16`
+on an A10, which is Ampere and so has bf16, which is why no `GradScaler` is
+needed anywhere), and the parameter accounting matches the variant exactly —
+304,494,530 stored, 394,144,784 touched per token at T=8 with 4 of 64 experts.
+
 ## Budget mechanics
 
 - **`Budget`** (`training/common.py`) is a wall-clock stop, not a schedule. A
   run that halts on it halts mid-cosine, which costs real loss; it exists so a
   bad throughput estimate costs money instead of costing the run.
+- **`Watchdog`** (`training/common.py`) is the other half of `Budget`. The
+  budget can only check the clock between steps, so it cannot see a hang
+  inside one — and the likely hang is the dataloader blocking on an HTTP read
+  from the stream. A thread watches a heartbeat and `os._exit(75)`s the
+  process when it goes stale, because ending the container is the only thing
+  that stops the billing; an exception would not interrupt a main thread stuck
+  in a socket read. Default 20 minutes, which has to clear the longest
+  *legitimate* gap — a checkpoint write to a network volume.
+- **A volume write is not durable until `commit()` returns.** Checkpoints are
+  committed as they are written, not at the end of the run, so an exit that is
+  not the clean one — timeout, OOM, watchdog — still leaves the last
+  checkpoint. Without that, a ten-hour run would keep nothing.
+- **`retries=0`** is set explicitly, so a crash loop cannot bill for container
+  boots.
 - **Modal caps a function at 24h.** The budget is set below the timeout so the
   run stops itself and checkpoints rather than being killed. It resumes from
   the volume either way.

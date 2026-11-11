@@ -365,6 +365,12 @@ def main(on_checkpoint=None):
     t0 = time.perf_counter()
     stop_reason = "reached the token target"
     rates: list[float] = []
+    # Throughput is sampled per step rather than per log interval. It used to
+    # be appended only every `log_every` steps, so a run shorter than one
+    # interval reported 0.0 tok/s -- and a short run is exactly what the GPU
+    # probes are. A zero there does not look like a failure, it silently sizes
+    # the cosine schedule from nothing.
+    step_rates: list[float] = []
 
     while step < total_steps:
         if budget.exhausted():
@@ -375,6 +381,7 @@ def main(on_checkpoint=None):
         for g in optimizer.param_groups:
             g["lr"] = cur_lr
 
+        t_step = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
         loss_accum = 0.0
 
@@ -406,6 +413,12 @@ def main(on_checkpoint=None):
         grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
         step += 1
+
+        # Taken here, above the logging/eval/checkpoint blocks, so none of
+        # their time is charged to training throughput.
+        step_dt = time.perf_counter() - t_step
+        if step_dt > 0:
+            step_rates.append(global_batch_tok / step_dt)
 
         if step % log_every == 0:
             dt = time.perf_counter() - t0
@@ -454,8 +467,15 @@ def main(on_checkpoint=None):
 
     watchdog.stop()
 
-    steady = sorted(rates[1:]) or sorted(rates)
+    # Drop the first step: it carries cuBLAS autotuning, allocator growth and
+    # the dataloader's first fetch, and is several times a steady-state step.
+    steady = sorted(step_rates[1:]) or sorted(step_rates)
     median_rate = steady[len(steady) // 2] if steady else 0.0
+    if not steady:
+        logger.warning(
+            "No completed steps to measure; throughput reported as 0. "
+            "Treat any token target derived from this as meaningless."
+        )
     achieved = median_rate * gflops_per_tok / 1e3
     summary = {
         "device": dev_name,
