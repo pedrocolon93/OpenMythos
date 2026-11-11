@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 
 # Validated categorical palette, in fixed slot order. Worst adjacent pair in
 # light mode: CVD Delta E 24.7, normal-vision 33.6 for the first two slots.
@@ -81,7 +82,41 @@ def read_rows(path: str) -> list[dict]:
                 rows.append(json.loads(line))
             except json.JSONDecodeError:
                 print(f"  {path}: skipping an unparseable line", file=sys.stderr)
-    return rows
+    return latest_attempt(rows)
+
+
+def latest_attempt(rows: list[dict]) -> list[dict]:
+    """
+    Collapse a record that spans several attempts down to the one that ran.
+
+    A single run's log or metrics.jsonl is not guaranteed to hold one pass
+    through the step range. Two things put a step in there twice: a resume,
+    which re-runs from the last checkpoint, and the OOM retry, which rebuilds
+    the run in the same container from step 0. The concept arm's log holds
+    four attempts -- three killed at step ~360 by a stale watchdog, then the
+    one that reached 1,907 -- and plotted raw it is a sawtooth that reads as
+    if the loss kept exploding and recovering.
+
+    Last write wins, per (kind, step). The attempt that produced the final
+    checkpoint is the one that wrote last at every step it reached, so this
+    keeps exactly its curve and nothing else, without needing to know where
+    the attempt boundaries were.
+
+    Args:
+        rows -- rows in file order, possibly spanning attempts
+
+    Returns:
+        One row per (kind, step), ordered by step.
+    """
+    keep: dict[tuple, dict] = {}
+    for row in rows:
+        keep[(row.get("kind"), row.get("step"))] = row
+    dropped = len(rows) - len(keep)
+    if dropped:
+        print(f"  collapsed {dropped} superseded row(s) from earlier attempts",
+              file=sys.stderr)
+    return sorted(keep.values(), key=lambda r: (r.get("step") or 0,
+                                                r.get("kind") or ""))
 
 
 def rolling_median(values: list[float], window: int = 9) -> list[float]:
@@ -109,7 +144,8 @@ def rolling_median(values: list[float], window: int = 9) -> list[float]:
 
 
 def plot(runs: list[tuple[str, list[dict]]], out: str, mode: str = "light",
-         title: str = "OpenMythos 300M", skip_tokens: float = 0.0) -> str:
+         title: str = "OpenMythos 300M", skip_tokens: float = 0.0,
+         note: str = "") -> str:
     """
     Two stacked panels: loss against tokens, throughput against tokens.
 
@@ -166,6 +202,7 @@ def plot(runs: list[tuple[str, list[dict]]], out: str, mode: str = "light",
             axis.spines[side].set_linewidth(1.0)
         axis.tick_params(colors=ink["muted"], labelsize=9, length=0)
 
+    end_labels: list[tuple[float, float, str, str]] = []
     for slot, (label, rows) in enumerate(runs):
         color = series[slot % len(series)]
         train = [r for r in rows if r.get("kind") == "train" and r.get("loss") is not None]
@@ -196,11 +233,29 @@ def plot(runs: list[tuple[str, list[dict]]], out: str, mode: str = "light",
                          markeredgewidth=1.8, label=f"{label} — eval")
             # One direct label per series, on the last point only. A number on
             # every point is the fastest way to make a loss curve unreadable.
-            ax_loss.annotate(
-                f"{ey[-1]:.3f}", (ex[-1], ey[-1]),
-                textcoords="offset points", xytext=(8, 2),
-                fontsize=10, color=ink["primary"], fontweight="medium",
-            )
+            # Drawn after the loop, because the whole point of an A/B is that
+            # the two finals land close together -- 3.9422 over 3.9460 struck
+            # through each other until these were spread apart.
+            end_labels.append((ex[-1], ey[-1], f"{ey[-1]:.4f}", color))
+
+    # Spread labels that would overlap. The whole point of an A/B is two
+    # finals that land close together, so this is the normal case, not an
+    # edge case: 3.9422 and 3.9460 struck through each other before this.
+    if end_labels:
+        lo, hi = ax_loss.get_ylim()
+        x_lo, x_hi = ax_loss.get_xlim()
+        gap = (hi - lo) * 0.032          # ~one 10pt line at this figure size
+        dx = (x_hi - x_lo) * 0.012
+        placed: list[float] = []
+        for x, y, text, color in sorted(end_labels, key=lambda t: t[1]):
+            at = y
+            if placed and at - placed[-1] < gap:
+                at = placed[-1] + gap
+            placed.append(at)
+            # Coloured, so a label that had to move is still attributable to
+            # its curve without tracing the y-position back.
+            ax_loss.text(x + dx, at, text, va="center", ha="left", fontsize=10,
+                         color=color, fontweight="medium", clip_on=False)
 
     ax_loss.set_ylabel("cross-entropy (nats/token)", color=ink["secondary"], fontsize=10)
     ax_tps.set_ylabel("thousand tokens/s", color=ink["secondary"], fontsize=10)
@@ -221,9 +276,21 @@ def plot(runs: list[tuple[str, list[dict]]], out: str, mode: str = "light",
                 "series. Dashed with markers: held-out loss.")
     if skip_tokens > 0:
         subtitle += f"  First {skip_tokens / 1e6:,.0f}M tokens not shown."
-    fig.text(0.125, 0.935, subtitle, ha="left", fontsize=9, color=ink["muted"])
+    if note:
+        subtitle += f"  {note}"
+    # Wrap rather than let it run off the canvas. The caveats are the part a
+    # reader most needs and the part most likely to be truncated, since they
+    # are appended last.
+    lines = textwrap.wrap(subtitle, width=128)
+    for i, line in enumerate(lines):
+        fig.text(0.125, 0.928 - i * 0.019, line, ha="left", fontsize=9,
+                 color=ink["muted"])
 
-    fig.subplots_adjust(top=0.90, bottom=0.085, left=0.085, right=0.965)
+    # Right margin leaves room for the direct end labels, which sit outside
+    # the axes; top grows with the subtitle so a third line cannot collide
+    # with the title.
+    fig.subplots_adjust(top=0.928 - len(lines) * 0.019 - 0.014,
+                        bottom=0.085, left=0.085, right=0.925)
     fig.savefig(out, dpi=160, facecolor=ink["surface"])
     plt.close(fig)
     return out
@@ -331,7 +398,7 @@ def rows_from_log(path: str, global_batch_tok: int = 131_072,
         steps = ", ".join(str(r["step"]) for r in dropped)
         print(f"  {os.path.basename(path)}: dropped throughput at step(s) "
               f"{steps} (pre-2026-11-11 mid-window eval reset)", file=sys.stderr)
-    return rows
+    return latest_attempt(rows)
 
 
 def main() -> None:
@@ -347,6 +414,11 @@ def main() -> None:
                     help="comma-separated labels; defaults to each file's parent dir")
     ap.add_argument("--mode", choices=["light", "dark"], default="light")
     ap.add_argument("--title", default="OpenMythos 300M")
+    ap.add_argument("--note", default="",
+                    help="one line appended to the subtitle, for a caveat the "
+                         "chart cannot show -- e.g. that two runs used "
+                         "different hardware, which makes the lower panel a "
+                         "record rather than a comparison")
     ap.add_argument("--skip-tokens", type=float, default=0.0,
                     help="drop rows before this many tokens (e.g. 40e6) so the "
                          "warmup does not crush the axis an A/B is read on")
@@ -370,7 +442,7 @@ def main() -> None:
         sys.exit("No metrics to plot.")
 
     out = plot(runs, args.out, mode=args.mode, title=args.title,
-               skip_tokens=args.skip_tokens)
+               skip_tokens=args.skip_tokens, note=args.note)
     for label, rows in runs:
         evals = [r for r in rows if r.get("eval_loss") is not None]
         last = evals[-1] if evals else {}

@@ -370,3 +370,57 @@ there is internal evidence no difference in initialization can produce.
 
 Re-running the control seeded would make it properly paired, at the cost of
 another ~$8. It was not done because the credit does not cover both.
+
+### The 300M A/B: the result
+
+Both checkpoints scored on one identical 524,288-token slice
+(`modal run modal_300m.py::compare`), 1,907 steps and 250M tokens each:
+
+| category | control | concept arm | delta | tokens |
+|---|---|---|---|---|
+| **overall** | 3.9704 | **3.9617** | **−0.0087** | 524,288 |
+| span_end | 3.8950 | 3.8634 | **−0.0316** | 60,103 |
+| unigram | 3.9721 | 3.9646 | −0.0076 | 332,035 |
+| after_span | 4.0066 | 4.0057 | −0.0009 | 110,165 |
+| none | 3.9688 | 3.9658 | −0.0031 | 21,985 |
+
+The arm is ahead, and the gradient has the shape the channel predicts: the
+gain is four times larger at `span_end` — the position where a multi-token
+ConceptNet span has just closed and the table injects its vector — than at
+positions the table never touches. Extra parameters would lift every category
+about equally. They do not, so what is helping is where the knowledge is.
+
+**The gates moved**, which rules out the other boring reading. All three
+started at 0.01 and grew 2–6×: `embed` to a mean of 0.0597, `e` to 0.0420,
+`attn` to 0.0170, with individual gates reaching 0.20. The model opened the
+channel rather than learning to ignore it. Had they stayed at 0.01, "ConceptNet
+does not help" and "the channel was never used" would have been
+indistinguishable.
+
+**The effect is attenuating with scale**, and that is the most interesting
+number here:
+
+| sweep | tokens | dim | span_end delta |
+|---|---|---|---|
+| big512 (seed 0) | 197M | 512 | −0.0838 |
+| 300M A/B | 250M | 768 | −0.0316 |
+
+Roughly a third of the benefit, at 1.5× the dim and 1.3× the tokens. That is
+the expected trajectory — the model learns from data what the table was
+lending it — and extrapolating it is the thing worth doing before spending
+more on this channel. It does not say the channel is worthless; it says its
+value is a decreasing function of how much text the model has already seen,
+and the useful question is where the curve crosses the ~9% throughput cost.
+
+**Caveats that have not gone away.** The overall −0.0087 is about 3× the
+measured seed spread (±0.003), so it is probably real but not comfortably so;
+the control is unseeded, so this is unpaired; and n=1 per arm. The
+per-category gradient carries more weight than the overall number precisely
+because it is internal to the arm.
+
+Throughput could not be measured from this pair: Modal served the control an
+H100 and the arm an H200, so the arm's higher tok/s is the card, not the
+channel. The dim-512 sweep's 90.3% remains the best estimate of the cost.
+
+Curves: `scripts/plot_curves.py`, which collapses an OOM-retried or resumed
+log to the attempt that actually finished.
