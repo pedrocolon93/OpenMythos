@@ -336,3 +336,37 @@ modal run modal_300m.py::compare \
 microbatches of held-out shard 1 — because a run's own final eval is taken at
 whatever position its eval iterator had reached, which differs between runs
 that stopped at different steps.
+
+### The 300M A/B: control numbers
+
+The control is the 250M-token H100 run of 2026-11-11 (`step_0001907.pt`),
+re-scored by `score` on the fixed slice — the first 64 microbatches of
+held-out shard 1, 524,288 tokens:
+
+| category | control loss | tokens |
+|---|---|---|
+| **overall** | **3.9704** | 524,288 |
+| `span_end` | 3.8950 | 60,103 |
+| `unigram` | 3.9721 | 332,035 |
+| `after_span` | 4.0066 | 110,165 |
+| `none` | 3.9688 | 21,985 |
+
+Note 3.9704 against the 3.9422 the run itself reported at exit. Same weights,
+different tokens: the in-run eval iterator had walked 1,907 steps into the
+held-out stream by then. That gap is the whole reason `score` exists, and it
+is larger than the effect an A/B is looking for — comparing two runs' own
+final evals would have been reading noise.
+
+**One limitation, stated plainly.** The control run predates `MYTHOS_SEED` and
+was unseeded, so the arm cannot share its base weights; the two differ by
+their initialization as well as by the channel. Prior sweeps put the
+seed-to-seed spread of a baseline at ±0.003 (dim 768, n=3) against an expected
+effect near −0.03, so this is roughly a ten-sigma question and the comparison
+survives — but it is a two-sample comparison with one sample each, not the
+paired design `build_model` gives the small-scale sweeps. The per-category
+gradient is the part that does not depend on the control at all: the channel
+injects at `span_end` and `unigram` and nowhere else, so a gain concentrated
+there is internal evidence no difference in initialization can produce.
+
+Re-running the control seeded would make it properly paired, at the cost of
+another ~$8. It was not done because the credit does not cover both.
