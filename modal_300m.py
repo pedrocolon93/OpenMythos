@@ -113,8 +113,8 @@ import modal
 # not.
 HARDWARE = {
     #              $/h   GB  microbatch (est. GB used)
-    "H100":      (3.95,  80, 12),   # 55.0
-    "A100-80GB": (2.50,  80, 12),   # 55.0
+    "H100":      (3.95,  80, 8),    # measured: 12 does not fit (76.8/79.2)
+    "A100-80GB": (2.50,  80, 8),    # measured: 12 does not fit (76.8/79.2)
     "L40S":      (1.95,  48, 8),    # 38.3
     "A100-40GB": (2.10,  40, 6),    # 29.9
     "A10":       (1.10,  24, 2),    # 13.2  <- measured: 4 does not fit
@@ -260,7 +260,44 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.main(on_checkpoint=on_checkpoint)
+
+    # Halve the microbatch and retry, in this same container, until it fits.
+    #
+    # The table in HARDWARE is a starting guess, and three successive guesses
+    # were wrong: microbatch 4 OOM'd an A10 at 21.6 of 22.1GiB, then 12 OOM'd
+    # both 80GB cards at 76.8 of 79.2. Activation memory does not scale the
+    # way the arithmetic suggested, so predicting it is the wrong approach --
+    # each wrong guess otherwise costs a fresh container boot and a rented
+    # minute to discover, and that is a bad way to spend a $30 credit.
+    #
+    # Retrying here instead costs only the seconds already burnt, because the
+    # container and the built image are still warm. Halving is safe for the
+    # run's shape: grad_accum is derived as 131_072 // (micro_batch *
+    # seq_len), so tokens per step stay fixed and the cosine schedule does not
+    # move. Only throughput pays.
+    import gc
+
+    import torch
+
+    while True:
+        os.environ["MYTHOS_MICRO_BATCH"] = str(micro_batch)
+        try:
+            return module.main(on_checkpoint=on_checkpoint)
+        except torch.OutOfMemoryError:
+            if micro_batch <= 1:
+                # Nothing left to halve. A single sequence not fitting is a
+                # real answer about this card, not something to retry.
+                print("OOM at microbatch 1: this card cannot hold one "
+                      "sequence of this model. Rent a bigger one.")
+                raise
+            micro_batch //= 2
+            print(f"OOM -> retrying at microbatch {micro_batch} "
+                  f"(grad_accum rises to keep tokens/step fixed)")
+            # The failed attempt's model, optimizer and graph are unreachable
+            # now that main() has unwound; make the allocator actually give
+            # the memory back before rebuilding.
+            gc.collect()
+            torch.cuda.empty_cache()
 
 
 @app.function(image=image, gpu=GPU, volumes=VOLUMES, timeout=25 * 60,
@@ -301,7 +338,10 @@ def measure(gpu_name: str = GPU, minutes: float = 6.0) -> dict:
     )
     summary["gpu"] = gpu_name
     summary["rate"] = rate
-    summary["micro_batch"] = micro_batch
+    # Not the value from HARDWARE: `_run` may have halved it to make it fit,
+    # and reporting the guess instead of what actually ran would put a
+    # microbatch in the survey table that OOMs the moment it is used.
+    summary.setdefault("micro_batch", micro_batch)
     summary["tokens_per_dollar"] = summary["tok_per_sec"] * 3600.0 / rate
     return summary
 
