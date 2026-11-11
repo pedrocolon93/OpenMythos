@@ -348,6 +348,16 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
             micro_batch //= 2
             print(f"OOM -> retrying at microbatch {micro_batch} "
                   f"(grad_accum rises to keep tokens/step fixed)")
+            # Disarm the failed attempt's stall watchdog before building the
+            # next one. It is a daemon thread, so it outlived the main() that
+            # armed it, and it is still counting from its last beat -- which
+            # was before the OOM. Left armed, it hard-exits this container
+            # roughly 20 minutes from now, killing a retry that is training
+            # perfectly well. That is not a guess: on 2026-11-11 it happened
+            # three times in a row on this exact path, each attempt dying at
+            # step ~360 two seconds after a healthy log line, and it read for
+            # all the world like a hardware stall.
+            module.Watchdog.stop_all()
             # The failed attempt's model, optimizer and graph are unreachable
             # now that main() has unwound; make the allocator actually give
             # the memory back before rebuilding.

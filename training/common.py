@@ -25,6 +25,7 @@ import os
 import sys
 import threading
 import time
+from typing import Callable, ClassVar
 
 import torch
 from loguru import logger
@@ -394,10 +395,58 @@ class Watchdog:
     and Adam moments to a network volume) or an eval pass. Hence a default in
     tens of minutes rather than seconds, and `beat()` around those too.
 
+    An armed watchdog MUST be stopped when the loop it watches ends, including
+    when that loop ends by raising. The thread is a daemon, so it survives the
+    stack it was created on; a watchdog left armed over a loop that is gone
+    goes on counting from its last beat and hard-exits the process `stall_
+    seconds` later -- taking down whatever is running by then. That is not a
+    hypothetical either: the OOM retry in modal_300m.py rebuilds the run in
+    the same container, and three such retries each trained happily for 20
+    minutes before the *previous* attempt's abandoned watchdog killed them,
+    which read in the log as a stall two seconds after a healthy step. Arming
+    registers the instance process-wide so `stop_all()` can disarm the lot,
+    and a second `start()` disarms the first, since one process trains one
+    loop and a second live watchdog means the first is an orphan.
+
     Args:
         stall_seconds -- idle time that counts as a stall; <=0 disables
         label         -- what to call the watched loop in the log line
     """
+
+    # Every watchdog that is currently armed in this process. A set, not a
+    # single slot, because disarming has to be total: if two ever get armed,
+    # both must be reachable to be stopped.
+    _armed: ClassVar[set[Watchdog]] = set()
+    _armed_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    # Seam: the real exit is untestable by nature (it takes the test runner
+    # with it), so the tests substitute a recorder here.
+    _exit: ClassVar[Callable[[int], None]] = os._exit
+
+    # Floor on the poll interval. Five seconds in a real run: the kill lands
+    # within seconds of the deadline and the thread costs nothing. The tests
+    # lower it so a sub-second threshold is actually observable.
+    _poll_floor: ClassVar[float] = 5.0
+
+    @classmethod
+    def stop_all(cls) -> int:
+        """
+        Disarm every watchdog armed in this process; return how many.
+
+        For a caller that survives the loop's failure and intends to start
+        another -- the OOM retry -- where the previous watchdog is no longer
+        reachable by name but is very much still counting.
+        """
+        with cls._armed_lock:
+            armed = list(cls._armed)
+        for dog in armed:
+            dog.stop()
+        if armed:
+            logger.info(
+                f"Disarmed {len(armed)} watchdog(s) left over from a previous "
+                "attempt in this process"
+            )
+        return len(armed)
 
     def __init__(self, stall_seconds: float, label: str = "training loop"):
         self.stall_seconds = stall_seconds
@@ -422,6 +471,20 @@ class Watchdog:
             logger.warning("Watchdog disabled; a hang will bill until the timeout")
             return self
         self.beat()
+        # One process, one training loop: anything already armed is an orphan
+        # of an attempt that has since unwound, and leaving it armed means it
+        # kills this attempt instead.
+        with self._armed_lock:
+            stale = [d for d in self._armed if d is not self]
+        for dog in stale:
+            logger.warning(
+                f"A watchdog on the {dog.label} was still armed when a new "
+                f"one started; disarming it (it would have exited the process "
+                f"{dog.stall_seconds / 60:.0f} min after its last beat)"
+            )
+            dog.stop()
+        with self._armed_lock:
+            self._armed.add(self)
         self._thread = threading.Thread(
             target=self._watch, name="stall-watchdog", daemon=True
         )
@@ -434,14 +497,18 @@ class Watchdog:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._armed_lock:
+            self._armed.discard(self)
 
     def _watch(self) -> None:
         # Poll well under the threshold so the kill lands near the deadline
         # rather than up to a full threshold late.
-        interval = max(5.0, min(30.0, self.stall_seconds / 8))
+        interval = max(self._poll_floor, min(30.0, self.stall_seconds / 8))
         while not self._stop.wait(interval):
             idle = self.idle_seconds
-            if idle >= self.stall_seconds:
+            # Re-read the flag: a stop() that lands during the wait must win,
+            # because the loop this watches may be long gone.
+            if idle >= self.stall_seconds and not self._stop.is_set():
                 logger.error(
                     f"STALLED: no progress from the {self.label} in "
                     f"{idle / 60:.1f} min (limit {self.stall_seconds / 60:.0f}). "
@@ -455,7 +522,11 @@ class Watchdog:
                         pass
                 # Not sys.exit: that raises in this thread only, and the main
                 # thread is the one that is stuck.
-                os._exit(EXIT_STALLED)
+                type(self)._exit(EXIT_STALLED)
+                # Unreachable in a real run -- os._exit does not return --
+                # but it keeps the invariant "fires at most once" true for a
+                # caller that substitutes the seam, and costs nothing.
+                return
 
     def __enter__(self) -> "Watchdog":
         return self.start()
