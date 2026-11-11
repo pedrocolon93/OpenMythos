@@ -214,6 +214,52 @@ strictly cheaper. Where the per-second billing does pay is the thing the single
 local GPU cannot do at all: ten paired runs at once, on the Starter plan's 10
 GPU concurrency, each stopping and billing nothing the second it finishes.
 
+## What the hardware actually does (measured on CUDA, 2026-11-11)
+
+Every figure above this section was measured on Apple MPS. These are the real
+ones: five minutes per card, the actual training loop, microbatch 8 on the
+80 GB cards and 2 on the A10.
+
+| GPU | $/h | mb | tok/s | TFLOP/s | MFU | tok/$ | $26 buys |
+|---|---|---|---|---|---|---|---|
+| **H100** | 3.95 | 8 | **26,432** | 62.5 | 6.3% | **24.1M** | **0.63B** |
+| A100-80GB | 2.50 | 8 | 11,793 | 27.9 | 8.9% | 17.0M | 0.44B |
+| A10 | 1.10 | 2 | 4,120 | 9.7 | 7.8% | 13.5M | 0.35B |
+
+**The H100 wins at every budget**, by roughly 1.8× the A10 on tokens per
+dollar: 6.4× the throughput for 3.6× the price. The pre-measurement guess in
+"What $30 actually buys" had the A10 as the thrifty option and was wrong,
+because it assumed every card could run the same microbatch. They cannot —
+the A10's 22 GiB forces microbatch 2, which means 64 sequential microbatches
+of two sequences per optimizer step, and kernels that small cannot fill even
+a small card.
+
+MFU is 6–9% everywhere, so the dispatch fix did **not** reproduce its 11.7×
+MPS result as an MFU figure on CUDA. That is not a contradiction: the fix
+removed 2,048 Python-loop iterations and their device syncs per forward, and
+what remains at 6% is a different limit — the architecture's own memory
+traffic, eight loop iterations deep, at a microbatch the card can hold. The
+honest reading is that the loop was *a* bottleneck, not *the* bottleneck, and
+the next one is activation memory.
+
+### Two measurement traps, both hit
+
+- **A probe that resumes from itself.** `measure` wrote checkpoints to the
+  durable volume, so a second probe of the same card resumed from the first
+  and reported a cumulative step count against one probe's elapsed time. An
+  A10 read as 9,557 tok/s against a true 4,551 — a 2.3× overstatement that
+  briefly inverted the ranking. Probes now write to container-local `/tmp`,
+  so each is a cold start by construction.
+- **Throughput sampled too rarely to exist.** `tok_per_sec` was appended once
+  per `log_every`=20 steps, but a five-minute probe on an A10 completes about
+  ten. It returned `0.0`, which nothing downstream reads as a failure:
+  `--auto-target` would have sized the cosine schedule from zero. Sampled per
+  step now, first step dropped.
+
+Both were caught only by cross-checking two independently derived numbers
+against each other. A single figure, reported confidently, would have chosen
+the wrong GPU.
+
 ## What the memory actually costs (measured on CUDA, 2026-11-11)
 
 The first run on real hardware OOM'd before its first optimizer step, which
