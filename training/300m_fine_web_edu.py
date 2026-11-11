@@ -411,7 +411,7 @@ def score_checkpoint(
     return out
 
 
-def main(on_checkpoint=None):
+def main(on_checkpoint=None, on_metrics=None):
     """
     Pretrain the 300M variant on one GPU under a wall-clock budget.
 
@@ -426,6 +426,16 @@ def main(on_checkpoint=None):
                          what was committed. Without this hook, ten hours of
                          periodic checkpoints would be lost on any exit that
                          is not the clean one.
+        on_metrics    -- called with one flat dict per log interval and per
+                         eval, while the run is still going. This is the live
+                         feed: `modal_300m.py` pushes it into a `modal.Dict`
+                         so a curve can be plotted from another machine
+                         mid-run, instead of waiting for the summary at the
+                         end or scraping it back out of container logs. Every
+                         row also lands in `metrics.jsonl` next to the
+                         checkpoints, which is what survives the container.
+                         Exceptions raised by this hook are swallowed: a
+                         metrics sink that is down must not end a paid run.
 
     Differs from the 3B script's lifecycle in that there is no distributed
     init and no FSDP: one GPU holds 304M parameters, their fp32 Adam moments
@@ -643,6 +653,38 @@ def main(on_checkpoint=None):
     # that opens the HTTP stream.
     watchdog = Watchdog(stall_minutes * 60.0, label="training loop").start()
 
+    metrics_path = os.path.join(ckpt_dir, "metrics.jsonl")
+    curve: list[dict] = []
+
+    def emit(**row):
+        """
+        Record one row of the curve, three ways.
+
+        In memory for the summary, appended to metrics.jsonl next to the
+        checkpoints (durable once the next commit returns), and handed to
+        on_metrics for the live feed. Both of the latter are wrapped: a full
+        disk or a metrics sink that is down must not end a run that is
+        training fine, and the row is already in `curve` either way.
+
+        The watchdog is beaten on both sides because on_metrics is a network
+        call -- it is a plausible place to block, and blocking here would
+        otherwise look exactly like a hung training loop.
+        """
+        row = {"at": time.time(), **row}
+        curve.append(row)
+        try:
+            with open(metrics_path, "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except OSError as exc:
+            logger.warning(f"Could not append to {metrics_path}: {exc}")
+        if on_metrics is not None:
+            watchdog.beat()
+            try:
+                on_metrics(row)
+            except Exception as exc:  # noqa: BLE001 - never fatal
+                logger.warning(f"on_metrics failed (continuing): {exc}")
+            watchdog.beat()
+
     def checkpoint(at_step: int) -> None:
         """
         Save, then make the save durable, beating the watchdog around both.
@@ -751,6 +793,19 @@ def main(on_checkpoint=None):
                 f"| {tok_per_sec:,.0f} tok/s {mfu}"
                 f"| {step * global_batch_tok / 1e9:.3f}B tokens | {budget.summary()}"
             )
+            emit(
+                kind="train",
+                step=step,
+                tokens=step * global_batch_tok,
+                loss=loss_accum,
+                grad_norm=float(grad_norm),
+                lr=cur_lr,
+                tok_per_sec=tok_per_sec,
+                tflops=(tok_per_sec * gflops_per_tok / 1e3),
+                mfu=(tok_per_sec * gflops_per_tok / 1e3 / peak) if peak else None,
+                hours=budget.elapsed_hours,
+                spend=budget.elapsed_hours * rate_per_hr,
+            )
             t0 = time.perf_counter()
             step_at_t0 = step
 
@@ -762,6 +817,14 @@ def main(on_checkpoint=None):
             logger.success(
                 f"step {step:6d} | eval loss {eval_loss:.4f} "
                 f"| eval ppl {torch.tensor(eval_loss).exp():.2f}"
+            )
+            emit(
+                kind="eval",
+                step=step,
+                tokens=step * global_batch_tok,
+                eval_loss=eval_loss,
+                hours=budget.elapsed_hours,
+                spend=budget.elapsed_hours * rate_per_hr,
             )
             t0 = time.perf_counter()  # don't bill eval time to training throughput
             step_at_t0 = step
@@ -861,6 +924,11 @@ def main(on_checkpoint=None):
         "target_tokens": target_tokens,
         "total_steps": total_steps,
         "seed": seed,
+        # The curve itself, so one JSON object is the whole run: no need to
+        # join a summary against a separate metrics file to plot it. The file
+        # still exists, for the live feed and for a run killed before it could
+        # write a summary at all.
+        "curve": curve,
         "eval_tokens": (final_detail or {}).get("tokens"),
         "eval_categories": (final_detail or {}).get("categories"),
         "concept": (
@@ -900,6 +968,18 @@ def main(on_checkpoint=None):
             }
         ),
     }
+
+    emit(
+        kind="final",
+        step=step,
+        tokens=step * global_batch_tok,
+        eval_loss=final,
+        eval_categories=(final_detail or {}).get("categories"),
+        hours=budget.elapsed_hours,
+        spend=budget.elapsed_hours * rate_per_hr,
+        stop_reason=stop_reason,
+        gates=summary["concept"]["gates"] if summary.get("concept") else None,
+    )
 
     # Write the summary next to the checkpoints and commit it. The container's
     # logs are the other record of a run, but they are harder to get at once

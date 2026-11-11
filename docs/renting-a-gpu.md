@@ -403,3 +403,52 @@ steps' worth of tokens by 10 steps' worth of elapsed time. The summary's
   thirds of the budget — on a lookup table. It also matches the tokenizer the
   concept tables are built against, so the concept channel can be switched on
   later without rebuilding them.
+
+## Watching a run while it is running
+
+A rented run that reports only at the end is a run you cannot stop early. The
+training script emits one flat row per log interval, per eval and one at exit,
+to three places at once:
+
+- **`curve` in the summary dict**, so one JSON object is the whole run.
+- **`metrics.jsonl` beside the checkpoints**, durable as of the next commit.
+  This is what a container that dies before writing a summary leaves behind.
+- **`on_metrics`**, a hook. `modal_300m.py` points it at a `modal.Dict` keyed
+  by run name, which is readable from any machine while the run is still
+  going.
+
+The Dict and the file fail in opposite ways and that is the reason for both.
+The Dict is live but is not a record — it is keyed by run name and a rerun
+overwrites it. The file is a record but only as durable as the last commit.
+`curves --source auto` takes the Dict when it has rows and falls back to the
+file.
+
+```bash
+modal run modal_300m.py::curves                      # every run, live
+modal run modal_300m.py::curves --runs main,concept-attend \
+    --skip-tokens 40e6 --out ab.png
+```
+
+The hook is wrapped so that it can never end a run: a metrics sink that is
+down costs a warning line, not two hours of H100. It also beats the watchdog
+on both sides, because a network call inside the training loop is a plausible
+place to block and blocking there would otherwise look exactly like a hang.
+
+**Plotting**: `scripts/plot_curves.py` also runs standalone on files already
+on disk, and with `--from-log` it reconstructs a curve from a container log —
+which is how the first 300M run, which finished before the hook existed, is
+still plottable as the control of an A/B.
+
+Two things the plotter does deliberately:
+
+- **No twin axis.** Loss and throughput get their own panel. Overlaying two
+  measures on one chart with two y-scales is the fastest way to make a
+  training chart lie about which curve moved.
+- **It drops exactly four throughput samples from pre-2026-11-11 logs**, at
+  steps 260, 760, 1260 and 1760. `eval_every`=250 is not a multiple of
+  `log_every`=20, so those evals reset the interval timer halfway through a
+  logging window while the rate was still divided by `log_every` — they read
+  2x high. They are found by that arithmetic and not by size, because a
+  threshold on magnitude also deletes the genuine 50–60k tok/s of the first
+  few hundred steps, which is not noise: it is the prefetch buffer draining,
+  and it is the most interesting thing in the panel.

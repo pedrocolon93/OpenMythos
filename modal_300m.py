@@ -220,6 +220,14 @@ VOLUMES = {"/ckpts": ckpt_vol, "/cache": cache_vol, "/concept": concept_vol}
 # Path of the real table inside the container, once the volume is mounted.
 CONCEPT_TABLE = "/concept/concept_table_gpt2.pt"
 
+# Live metrics, keyed by run name. A modal.Dict is readable from anywhere
+# while the run is still going, which is the point: the alternative is
+# scraping numbers back out of container logs after the fact, or waiting
+# two hours for the summary. Rows also go to metrics.jsonl on the checkpoint
+# volume, which is what survives a container that dies before it can write
+# a summary -- the Dict is for watching, the file is the record.
+metrics_dict = modal.Dict.from_name("openmythos-300m-metrics", create_if_missing=True)
+
 
 # ---------------------------------------------------------------------------
 # Running the training script
@@ -228,7 +236,8 @@ CONCEPT_TABLE = "/concept/concept_table_gpt2.pt"
 
 def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
          ckpt_dir: str, on_checkpoint=None, stall_minutes: float = 20.0,
-         concept: dict | None = None, seed: int = 0) -> dict:
+         concept: dict | None = None, seed: int = 0,
+         metrics_key: str = "") -> dict:
     """
     Import the training script and run it with the budget wired in.
 
@@ -256,6 +265,9 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
         seed          -- base-weight seed. An arm and its control must share
                          it, or they differ by their initialization as well as
                          by the channel.
+        metrics_key    -- key in the shared `metrics_dict` to publish the
+                         live curve under. Empty disables the live feed;
+                         metrics.jsonl is written either way.
 
     Returns:
         The training script's summary dict.
@@ -290,6 +302,20 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
+    # The live feed. Seeded from whatever is already under this key so a
+    # resumed leg extends its run's curve instead of truncating it to its own
+    # steps, and republished whole on every row because a Dict value is
+    # replaced, not appended to. A curve is ~95 rows per 1,900-step run, so
+    # the rewrite is cheap and, unlike a read-modify-write, cannot interleave
+    # badly with itself.
+    on_metrics = None
+    if metrics_key:
+        rows = list(metrics_dict.get(metrics_key, []))
+
+        def on_metrics(row, _rows=rows, _key=metrics_key):  # noqa: F811
+            _rows.append(row)
+            metrics_dict[_key] = _rows
+
     # Halve the microbatch and retry, in this same container, until it fits.
     #
     # The table in HARDWARE is a starting guess, and three successive guesses
@@ -311,7 +337,7 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
     while True:
         os.environ["MYTHOS_MICRO_BATCH"] = str(micro_batch)
         try:
-            return module.main(on_checkpoint=on_checkpoint)
+            return module.main(on_checkpoint=on_checkpoint, on_metrics=on_metrics)
         except torch.OutOfMemoryError:
             if micro_batch <= 1:
                 # Nothing left to halve. A single sequence not fitting is a
@@ -453,6 +479,7 @@ def train(gpu_name: str = GPU, hours: float | None = None,
     if run:
         os.makedirs(ckpt_dir, exist_ok=True)
     summary = _run(
+        metrics_key=run or "main",
         target_tokens=target_tokens,
         max_hours=hours,
         rate=rate,
@@ -900,7 +927,36 @@ def main():
 
 
 @app.local_entrypoint()
-def compare(control: str, arm: str, gpu: str = GPU, batches: int = 64):
+def scoreone(ckpt: str, gpu: str = "H100", batches: int = 64):
+    """
+    Score one checkpoint on the fixed held-out slice.
+
+    A thin wrapper over `score` whose only job is to choose the card.
+    `score`'s decorator fixes the GPU at the module default, and calling the
+    function directly gives no way to override it -- a scoring job queued for
+    an unavailable A10 waits indefinitely while a free H100 sits next to it.
+    Scoring is a fixed amount of work, so the fastest card is also the
+    cheapest: 64 microbatches is about 30 seconds of H100.
+
+    Args:
+        ckpt    -- path on the volume, e.g. "concept-mean-e/step_0001907.pt"
+        gpu     -- card to score on
+        batches -- microbatches to score
+    """
+    out = score.with_options(gpu=gpu).remote(ckpt=ckpt, batches=batches)
+    print()
+    print("=" * 72)
+    print(f"  {out['ckpt']}  (step {out['step']})")
+    print(f"  {'overall':>12}: {out['loss']:.4f}  over {out['tokens']:,} tokens")
+    for name, row in out["categories"].items():
+        print(f"  {name:>12}: {row['loss']:.4f}  ({row['tokens']:,} tok)")
+    print(f"  {'concept':>12}: {out['concept']}")
+    print("=" * 72)
+    return out
+
+
+@app.local_entrypoint()
+def compare(control: str, arm: str, gpu: str = "H100", batches: int = 64):
     """
     Score a control and an arm on the identical held-out slice, and diff them.
 
@@ -952,3 +1008,92 @@ def compare(control: str, arm: str, gpu: str = GPU, batches: int = 64):
     print("  not placebos.")
     print("=" * 78)
     return {"control": c, "arm": a}
+
+
+@app.local_entrypoint()
+def curves(runs: str = "", out: str = "curves.png", mode: str = "light",
+           skip_tokens: float = 0.0, source: str = "auto",
+           title: str = "OpenMythos 300M"):
+    """
+    Plot the loss and throughput curves of one or more runs.
+
+    Two sources, because they fail in opposite ways. The `modal.Dict` is live
+    -- it has the current row of a run that is still going, which is the only
+    way to see a curve without waiting two hours or scraping container logs --
+    but it is not a record: it is keyed by run name and a rerun overwrites it.
+    `metrics.jsonl` on the checkpoint volume is the record, durable as of the
+    last commit, and is what a run that died mid-flight leaves behind. "auto"
+    takes the Dict when it has rows and falls back to the file.
+
+    With no `--runs`, plots every key the Dict knows about.
+
+        modal run modal_300m.py::curves                       # everything, live
+        modal run modal_300m.py::curves --runs main,concept-attend \
+            --skip-tokens 40e6 --out ab.png
+
+    Args:
+        runs        -- comma-separated run keys; empty means all
+        out         -- PNG path to write locally
+        mode        -- light | dark
+        skip_tokens -- drop the first N tokens, so a warmup that falls 4 nats
+                       does not crush the axis a 0.03-nat A/B is read on
+        source      -- auto | dict | volume
+        title       -- figure title
+    """
+    import importlib.util
+    import json
+    import os
+
+    spec = importlib.util.spec_from_file_location(
+        "plot_curves", os.path.join(os.path.dirname(__file__), "scripts", "plot_curves.py")
+    )
+    plot_curves = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plot_curves)
+
+    keys = [k.strip() for k in runs.split(",") if k.strip()]
+    if not keys:
+        try:
+            keys = sorted(metrics_dict.keys())
+        except Exception as exc:  # noqa: BLE001
+            print(f"  Could not list the metrics Dict: {exc}")
+            keys = []
+        if not keys:
+            print("  No runs in the metrics Dict. Pass --runs, or --source volume.")
+            return
+
+    collected = []
+    for key in keys:
+        rows = []
+        if source in ("auto", "dict"):
+            try:
+                rows = list(metrics_dict.get(key, []))
+            except Exception as exc:  # noqa: BLE001
+                print(f"  {key}: Dict read failed ({exc})")
+        if not rows and source in ("auto", "volume"):
+            remote = "metrics.jsonl" if key == "main" else f"{key}/metrics.jsonl"
+            try:
+                raw = b"".join(ckpt_vol.read_file(remote))
+                rows = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+                print(f"  {key}: {len(rows)} rows from the volume")
+            except Exception as exc:  # noqa: BLE001
+                print(f"  {key}: nothing on the volume either ({exc})")
+        else:
+            if rows:
+                print(f"  {key}: {len(rows)} rows from the live Dict")
+        if rows:
+            collected.append((key, rows))
+
+    if not collected:
+        print("\n  Nothing to plot.")
+        return
+
+    path = plot_curves.plot(collected, out, mode=mode, title=title,
+                            skip_tokens=skip_tokens)
+    for label, rows in collected:
+        evals = [r for r in rows if r.get("eval_loss") is not None]
+        if evals:
+            last = evals[-1]
+            print(f"  {label:24s} final eval {last['eval_loss']:.4f} "
+                  f"at {last.get('tokens', 0) / 1e6:,.0f}M tokens")
+    print(f"\n  Wrote {path}")
+    return path
