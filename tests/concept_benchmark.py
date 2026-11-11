@@ -83,7 +83,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from open_mythos import OpenMythos  # noqa: E402
-from open_mythos.main import ConceptFusion  # noqa: E402
+from open_mythos.main import ConceptFusion, MythosConfig  # noqa: E402
 from tests.small_benchmark import build_tiny_cfg, count_params, fmt_count  # noqa: E402
 
 CATEGORIES = ("span_end", "unigram", "after_span", "none")
@@ -325,6 +325,60 @@ def build_base_cfg(vocab_size: int, args: argparse.Namespace):
     return cfg
 
 
+CONCEPT_CFG_FIELDS = frozenset(
+    f.name
+    for f in dataclasses.fields(MythosConfig)
+    if f.name == "use_concept_injection" or f.name.startswith("concept_")
+)
+
+
+def concept_overrides(args: argparse.Namespace) -> dict:
+    """
+    Every concept field of MythosConfig, mapped from the CLI.
+
+    The completeness check at the bottom is the point of this function. It
+    used to be a hand-written `dataclasses.replace` call, which silently left
+    out the seven `concept_router_*` fields -- so a router arm would have
+    built, trained, reported its router settings in its metadata, and run with
+    the router off. A dead arm that looks alive is the one failure this
+    harness cannot absorb, because its answer ("no effect") is exactly the
+    answer a working arm might give.
+
+    Now adding a field to the config and not to this mapping raises before any
+    GPU time is spent, which is the behaviour the old code should have had.
+    """
+    overrides = {
+        "use_concept_injection": True,
+        "concept_dim": 300,
+        "concept_max_span": args.max_span,
+        "concept_sites": tuple(args.sites.split(",")),
+        "concept_combiner": args.combiner,
+        "concept_attn_dim": 64,
+        "concept_gate_init": args.gate_init,
+        "concept_walk": args.walk,
+        "concept_walk_k": args.walk_k,
+        "concept_walk_fanout": args.walk_fanout,
+        "concept_walk_gate_init": args.walk_gate_init,
+        "concept_router": args.router,
+        "concept_router_paths": tuple(args.router_paths.split(",")),
+        "concept_router_mode": args.router_mode,
+        "concept_router_temp": args.router_temp,
+        "concept_router_halt": args.router_halt,
+        "concept_router_gate_init": args.router_gate_init,
+        "concept_router_mem_gate_init": args.router_mem_gate_init,
+    }
+    missing = CONCEPT_CFG_FIELDS - overrides.keys()
+    stray = overrides.keys() - CONCEPT_CFG_FIELDS
+    if missing or stray:
+        raise RuntimeError(
+            "concept_overrides() is out of step with MythosConfig: "
+            f"missing={sorted(missing)} unknown={sorted(stray)}. Every concept "
+            "field must be set from the CLI here, or an arm can run with it "
+            "silently at its default."
+        )
+    return overrides
+
+
 def build_model(args: argparse.Namespace, vocab_size: int):
     """Build the run's model, sharing base weights with the baseline for its seed."""
     base_cfg = build_base_cfg(vocab_size, args)
@@ -333,20 +387,7 @@ def build_model(args: argparse.Namespace, vocab_size: int):
     if args.variant == "baseline":
         return base, base_cfg
 
-    cfg = dataclasses.replace(
-        base_cfg,
-        use_concept_injection=True,
-        concept_dim=300,
-        concept_max_span=args.max_span,
-        concept_sites=tuple(args.sites.split(",")),
-        concept_combiner=args.combiner,
-        concept_attn_dim=64,
-        concept_gate_init=args.gate_init,
-        concept_walk=args.walk,
-        concept_walk_k=args.walk_k,
-        concept_walk_fanout=args.walk_fanout,
-        concept_walk_gate_init=args.walk_gate_init,
-    )
+    cfg = dataclasses.replace(base_cfg, **concept_overrides(args))
     torch.manual_seed(args.seed)
     model = OpenMythos(cfg)
     missing, unexpected = model.load_state_dict(base.state_dict(), strict=False)
@@ -619,6 +660,15 @@ def run(args: argparse.Namespace) -> None:
         "walk_k": args.walk_k if args.walk != "none" else None,
         "walk_fanout": args.walk_fanout if args.walk != "none" else None,
         "walk_gate_init": args.walk_gate_init if args.walk != "none" else None,
+        "router": args.router,
+        "router_paths": args.router_paths if args.router != "none" else None,
+        "router_mode": args.router_mode if args.router != "none" else None,
+        "router_temp": args.router_temp if args.router != "none" else None,
+        "router_halt": args.router_halt if args.router != "none" else None,
+        "router_gate_init": args.router_gate_init if args.router != "none" else None,
+        "router_mem_gate_init": (
+            args.router_mem_gate_init if args.router != "none" else None
+        ),
         "graph_summary": graph_summary,
         "shuffle_seed": SHUFFLE_SEED + args.seed if args.variant.startswith("shuffled") else None,
         "final_eval": final,
@@ -1219,6 +1269,30 @@ def parse_args() -> argparse.Namespace:
                     help="starting value for the retrieval gates; 0 makes the arm start as "
                     "exactly the model with --walk none")
     rp.add_argument("--walk-fanout", type=int, default=4, help="neighbours considered per seed")
+    # The router's flags. They were absent entirely until now, while
+    # build_model enumerated config fields by hand -- so there was no way to
+    # reach the router, and had there been, the field would have been dropped.
+    # See concept_overrides(). They sit on `run` for the same reason --walk
+    # does: sweep() does not forward them to its children, and argparse
+    # rejecting `sweep --router mix` is better than sweep silently running the
+    # whole grid with the router off.
+    rp.add_argument("--router", choices=["none", "mix"], default="none",
+                    help="per-iteration path picker in front of the attn site; "
+                    "needs --sites to include attn and --combiner attend")
+    rp.add_argument("--router-paths", default="none,own,memory",
+                    help="comma-separated action space from none,own,memory,walk "
+                    "('walk' also needs --walk fixed)")
+    rp.add_argument("--router-mode", choices=["soft", "gumbel", "hard"], default="soft",
+                    help="how the discrete choice is made differentiable")
+    rp.add_argument("--router-temp", type=float, default=1.0,
+                    help="softmax/Gumbel temperature for the router logits")
+    rp.add_argument("--router-halt", choices=["free", "live"], default="free",
+                    help="whether halted positions still route")
+    rp.add_argument("--router-gate-init", type=float, default=0.0,
+                    help="starting value for the router gate; 0 makes the arm start as "
+                    "exactly the model with --router none")
+    rp.add_argument("--router-mem-gate-init", type=float, default=0.0,
+                    help="starting value for the memory path's own gate")
 
     sp = sub.add_parser("sweep", help="run the full grid, a few jobs at a time")
     common(sp)
