@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import math
 import os
+import sys
+import threading
 import time
 
 import torch
@@ -352,6 +354,114 @@ class Budget:
             f"{self.elapsed_hours:.2f}h / {self.max_hours:.2f}h elapsed, "
             f"${self.spent:.2f} spent"
         )
+
+
+# ---------------------------------------------------------------------------
+# Stall watchdog
+# ---------------------------------------------------------------------------
+
+# Exit status the watchdog kills the process with. Distinct from 1 so a stall
+# is tellable from an ordinary crash in the platform's logs.
+EXIT_STALLED = 75
+
+
+class Watchdog:
+    """
+    Kill the process if the training loop stops making progress.
+
+    `Budget` stops a run that is taking too long. This stops one that has
+    stopped entirely, which is a different failure with the same cost: a hung
+    run bills per second at exactly the rate a working one does.
+
+    The budget check only runs between steps, so it cannot see a hang *inside*
+    a step. That is the likely place for one here — the dataloader streams
+    FineWeb-Edu over HTTP, and a socket read that never returns blocks the
+    loop forever while the meter runs. Without this, the first thing to notice
+    would be the platform's own function timeout, hours and dollars later.
+    (This is not hypothetical: a local shard check on this project once sat 37
+    minutes on a single parquet fetch before it was killed by hand.)
+
+    A thread watches a heartbeat the loop updates as it goes, and hard-exits
+    the process when it goes stale. `os._exit` is deliberate and the reason
+    this works: raising an exception in this thread would not interrupt a main
+    thread blocked in a socket read, and nothing is salvageable at that point
+    anyway — the checkpoint on the volume is the last committed one. Exiting
+    non-zero is what ends the container, and ending the container is what
+    stops the billing.
+
+    The threshold has to clear the longest *legitimate* gap between beats,
+    which is not a training step: it is a checkpoint save (~3.7GB of weights
+    and Adam moments to a network volume) or an eval pass. Hence a default in
+    tens of minutes rather than seconds, and `beat()` around those too.
+
+    Args:
+        stall_seconds -- idle time that counts as a stall; <=0 disables
+        label         -- what to call the watched loop in the log line
+    """
+
+    def __init__(self, stall_seconds: float, label: str = "training loop"):
+        self.stall_seconds = stall_seconds
+        self.label = label
+        self._last = time.monotonic()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def beat(self) -> None:
+        """Record progress. Cheap enough to call every microbatch."""
+        with self._lock:
+            self._last = time.monotonic()
+
+    @property
+    def idle_seconds(self) -> float:
+        with self._lock:
+            return time.monotonic() - self._last
+
+    def start(self) -> "Watchdog":
+        if self.stall_seconds <= 0:
+            logger.warning("Watchdog disabled; a hang will bill until the timeout")
+            return self
+        self.beat()
+        self._thread = threading.Thread(
+            target=self._watch, name="stall-watchdog", daemon=True
+        )
+        self._thread.start()
+        logger.info(
+            f"Watchdog armed: exit {EXIT_STALLED} if the {self.label} is idle "
+            f"{self.stall_seconds / 60:.0f} min"
+        )
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _watch(self) -> None:
+        # Poll well under the threshold so the kill lands near the deadline
+        # rather than up to a full threshold late.
+        interval = max(5.0, min(30.0, self.stall_seconds / 8))
+        while not self._stop.wait(interval):
+            idle = self.idle_seconds
+            if idle >= self.stall_seconds:
+                logger.error(
+                    f"STALLED: no progress from the {self.label} in "
+                    f"{idle / 60:.1f} min (limit {self.stall_seconds / 60:.0f}). "
+                    f"Exiting {EXIT_STALLED} to stop being billed. The newest "
+                    "committed checkpoint is intact; resume from it."
+                )
+                for stream in (sys.stdout, sys.stderr):
+                    try:
+                        stream.flush()
+                    except Exception:  # a broken pipe must not block the exit
+                        pass
+                # Not sys.exit: that raises in this thread only, and the main
+                # thread is the one that is stuck.
+                os._exit(EXIT_STALLED)
+
+    def __enter__(self) -> "Watchdog":
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
 
 
 def active_params_per_token(model, cfg) -> int:

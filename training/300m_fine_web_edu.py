@@ -31,6 +31,7 @@ On Modal (recommended; see modal_300m.py for the budget arithmetic):
     modal run --detach modal_300m.py::train
 """
 
+import json
 import os
 import sys
 import time
@@ -49,6 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (  # noqa: E402
     Budget,
     FineWebEduDataset,
+    Watchdog,
     _list_ckpts,
     active_params_per_token,
     get_lr,
@@ -147,9 +149,21 @@ def evaluate(model, loader_iter, device, vocab_size, amp_ctx, batches: int) -> f
 # ---------------------------------------------------------------------------
 
 
-def main():
+def main(on_checkpoint=None):
     """
     Pretrain the 300M variant on one GPU under a wall-clock budget.
+
+    Args:
+        on_checkpoint -- called with no arguments after every save,
+                         including the final one. This is how a rented run
+                         makes a checkpoint durable rather than merely
+                         written: on Modal a volume write is only guaranteed
+                         to survive the container once `commit()` has
+                         returned, so a run that is killed -- by the function
+                         timeout, an OOM, or the stall watchdog -- keeps only
+                         what was committed. Without this hook, ten hours of
+                         periodic checkpoints would be lost on any exit that
+                         is not the clean one.
 
     Differs from the 3B script's lifecycle in that there is no distributed
     init and no FSDP: one GPU holds 304M parameters, their fp32 Adam moments
@@ -201,6 +215,10 @@ def main():
     max_hours = float(max_hours) if max_hours else None
     rate_per_hr = float(os.environ.get("MYTHOS_RATE_PER_HR", 0.0))
     ckpt_dir = os.environ.get("MYTHOS_CKPT_DIR", "checkpoints")
+    # Idle time that counts as a hang. Has to clear the longest legitimate
+    # gap between heartbeats, which is a checkpoint save to a network volume
+    # or an eval pass, not a training step -- so minutes, not seconds.
+    stall_minutes = float(os.environ.get("MYTHOS_STALL_MINUTES", 20.0))
 
     total_steps = max(1, target_tokens // global_batch_tok)
     warmup_steps = max(100, int(0.02 * total_steps))
@@ -224,8 +242,21 @@ def main():
     # ------------------------------------------------------------------
     # Model
     # ------------------------------------------------------------------
+    # Every card this run is ever launched on (H100, A100, L40S, A10, L4) is
+    # Ampere or newer and so supports bf16, which is why there is no
+    # GradScaler anywhere here: bf16 keeps fp32's exponent range and does not
+    # need loss scaling. The float16 fallback below is unreachable on that
+    # hardware set and would need a scaler to be safe -- do not route a
+    # pre-Ampere card (T4, V100) here without adding one.
     bf16_ok = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if bf16_ok else torch.float16
+
+    # Anything still running in fp32 under autocast -- the optimizer math and
+    # the norms -- gets tensor cores instead of the fp32 pipeline. Free on
+    # Ampere and newer, and this model does enough small matmuls for it to
+    # matter.
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
     amp_ctx = (
         torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
         if device == "cuda"
@@ -297,6 +328,35 @@ def main():
     # ------------------------------------------------------------------
     # Training loop
     # ------------------------------------------------------------------
+    # Arm the stall guard before the first batch is pulled: the dataloader's
+    # first fetch is itself a plausible place to hang, since it is the one
+    # that opens the HTTP stream.
+    watchdog = Watchdog(stall_minutes * 60.0, label="training loop").start()
+
+    def checkpoint(at_step: int) -> None:
+        """
+        Save, then make the save durable, beating the watchdog around both.
+
+        One path for every checkpoint in this script so the commit can never
+        be forgotten at one of the call sites -- which is the whole failure
+        this exists to prevent, since an uncommitted volume write does not
+        survive the container.
+
+        The beats matter: a 3.7GB write to a network volume plus a commit is
+        easily the longest legitimate gap between heartbeats in the run, and
+        without them the watchdog would eventually kill a run for the crime
+        of saving its own progress.
+        """
+        watchdog.beat()
+        save_checkpoint(
+            model, optimizer, at_step, cfg, cfg.vocab_size, ckpt_dir,
+            ddp=False, master=True,
+        )
+        if on_checkpoint is not None:
+            on_checkpoint()
+            logger.info("Checkpoint committed to durable storage")
+        watchdog.beat()
+
     model.train()
     data_iter = iter(train_loader)
     eval_iter = iter(eval_loader)
@@ -324,6 +384,11 @@ def main():
             except StopIteration:
                 data_iter = iter(train_loader)
                 x, y = next(data_iter)
+
+            # One beat per microbatch, not per step: with grad_accum of 32 a
+            # step is long, and the fetch above is the thing most likely to
+            # block.
+            watchdog.beat()
 
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
@@ -359,6 +424,7 @@ def main():
             t0 = time.perf_counter()
 
         if step % eval_every == 0:
+            watchdog.beat()
             eval_loss = evaluate(
                 model, eval_iter, device, cfg.vocab_size, amp_ctx, eval_batches
             )
@@ -369,21 +435,16 @@ def main():
             t0 = time.perf_counter()  # don't bill eval time to training throughput
 
         if step % ckpt_every == 0:
-            save_checkpoint(
-                model, optimizer, step, cfg, cfg.vocab_size, ckpt_dir,
-                ddp=False, master=True,
-            )
+            checkpoint(step)
             last_saved = step
             t0 = time.perf_counter()
 
     if step != last_saved:
         # Without this the tokens since the last periodic save are lost, which
         # for a budget-stopped run is most of the final interval.
-        save_checkpoint(
-            model, optimizer, step, cfg, cfg.vocab_size, ckpt_dir,
-            ddp=False, master=True,
-        )
+        checkpoint(step)
 
+    watchdog.beat()
     final = evaluate(model, eval_iter, device, cfg.vocab_size, amp_ctx, eval_batches)
     logger.success(
         f"Stopped: {stop_reason}. step {step}/{total_steps}, "
@@ -391,10 +452,12 @@ def main():
         f"(ppl {torch.tensor(final).exp():.2f}), {budget.summary()}"
     )
 
+    watchdog.stop()
+
     steady = sorted(rates[1:]) or sorted(rates)
     median_rate = steady[len(steady) // 2] if steady else 0.0
     achieved = median_rate * gflops_per_tok / 1e3
-    return {
+    summary = {
         "device": dev_name,
         "steps": step,
         "tokens": step * global_batch_tok,
@@ -405,7 +468,31 @@ def main():
         "eval_loss": final,
         "hours": budget.elapsed_hours,
         "stop_reason": stop_reason,
+        "amp_dtype": str(amp_dtype),
+        "micro_batch": micro_batch,
+        "grad_accum": grad_accum,
+        "target_tokens": target_tokens,
+        "total_steps": total_steps,
     }
+
+    # Write the summary next to the checkpoints and commit it. The container's
+    # logs are the other record of a run, but they are harder to get at once
+    # it is gone and they are not structured; this is a file the next leg, or
+    # a human asking "did that actually finish", can read straight off the
+    # volume. Appended rather than overwritten so a chain of legs leaves a
+    # history instead of only its last entry.
+    try:
+        log_path = os.path.join(ckpt_dir, "runs.jsonl")
+        with open(log_path, "a") as fh:
+            fh.write(json.dumps({"at": time.time(), **summary}) + "\n")
+        if on_checkpoint is not None:
+            on_checkpoint()
+    except OSError as exc:
+        # A run that trained fine must not be reported as failed because its
+        # receipt could not be written.
+        logger.warning(f"Could not write {log_path}: {exc}")
+
+    return summary
 
 
 if __name__ == "__main__":

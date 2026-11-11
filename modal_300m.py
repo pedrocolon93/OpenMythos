@@ -12,8 +12,35 @@ stops costing money at that second.
     modal run modal_300m.py::survey             # ~$1, 10 min: which GPU to rent
     modal run modal_300m.py::calibrate          # ~$0.25: how many tokens fit
     modal run --detach modal_300m.py::train     # the real run, one call
-    modal run --detach modal_300m.py::train_long \
-        --gpu L4 --budget 26 --target-tokens 900000000
+
+    # Ten hours on an A10 (~$11), sizing its own schedule, surviving a dead
+    # leg, and stopping itself if it hangs:
+    modal run --detach modal_300m.py::train_long --gpu A10 --hours 10
+
+    modal run modal_300m.py::status             # free: progress and failures
+    modal run modal_300m.py::status --download latest
+
+Three things stop this from quietly spending money, because a rented run bills
+per second whether or not it is making progress:
+
+  * The stall watchdog. `Budget` only gets to check the clock between steps,
+    so it cannot see a hang *inside* one — and the likely hang here is the
+    dataloader blocking on an HTTP read from the FineWeb-Edu stream. A thread
+    watches a heartbeat and exits the process (status 75) if the loop goes
+    quiet for `MYTHOS_STALL_MINUTES`, default 20. Exiting ends the container,
+    and ending the container is what stops the meter.
+  * `retries=0`, set explicitly. A retrying function would pay for container
+    boots on a crash loop; a leg that dies propagates and ends the chain
+    instead, and `train_long` also stops on its own if a leg advances no
+    steps.
+  * The function timeout, as the last line of defence rather than the first.
+    It is the one exit that does NOT checkpoint, which is why the budget is
+    always set below it.
+
+Checkpoints are committed as they are written, not at the end. On Modal a
+volume write only survives the container once `commit()` has returned, so
+without that a ten-hour run killed by any of the three exits above would keep
+nothing.
 
 Run `survey` before deciding the hardware and `calibrate` before deciding the
 token budget. Neither is ceremony:
@@ -39,8 +66,8 @@ makes a dead leg survivable: the next one resumes instead of starting over.
 
 `--detach` on the real run matters: without it, closing the laptop kills the
 app. Watch it with `modal app logs <app-id>` (printed on launch) or at
-modal.com/apps, and pull the result down with
-`modal volume get openmythos-300m-ckpts <file>`.
+modal.com/apps; `status` reports progress and the reason each leg stopped
+without renting anything, and pulls the weights down.
 """
 
 import modal
@@ -49,24 +76,37 @@ import modal
 # Budget
 # ---------------------------------------------------------------------------
 
-# Modal list price in $/hour, and the microbatch that fits each card's memory.
+# Modal list price in $/hour, VRAM in GB, and the microbatch that fits it.
 # 304M parameters plus fp32 Adam moments is ~3.7GB before activations; eight
-# retained loop passes are what actually sets the microbatch. Prices checked
-# against modal.com/pricing on 2026-10-18; if one is stale the only effect is
-# that the logged spend drifts from the invoice.
+# retained loop passes are what actually sets the microbatch, which is why the
+# microbatch column tracks memory and not price. Prices checked against
+# modal.com/pricing on 2026-10-18 and the A10's re-checked 2026-11-11; if one
+# is stale the only effect is that the logged spend drifts from the invoice.
+#
+# The microbatch figures are inferred from that arithmetic, not measured on
+# CUDA. If one OOMs, halve it: `grad_accum` is derived as
+# 131_072 // (micro_batch * seq_len), so tokens per step stay at 131,072 and
+# the cosine schedule is unchanged by the halving. Throughput drops somewhat;
+# nothing about the run's shape does.
 HARDWARE = {
-    "H100":      (3.95, 16),
-    "A100-80GB": (2.50, 16),
-    "A100-40GB": (2.10, 8),
-    "L40S":      (1.95, 8),
-    "A10":       (1.10, 4),
-    "L4":        (0.80, 4),
+    #              $/h   GB  microbatch
+    "H100":      (3.95,  80, 16),
+    "A100-80GB": (2.50,  80, 16),
+    "A100-40GB": (2.10,  40, 8),
+    "L40S":      (1.95,  48, 8),
+    "A10":       (1.10,  24, 4),
+    "L4":        (0.80,  24, 4),
 }
 
 # What `train` rents. Change this to whatever `survey` ranks first.
 #
-# A100-80GB is the default because it is the safe one — 80GB cannot OOM at
-# this size — but on paper it is the worst value in the table above. Holding
+# A10 (24GB, $1.10/h) is the default because this budget buys wall clock, not
+# scale: $11 of A10 is ten hours, where the same ten hours of A100-80GB is
+# $25 and leaves nothing for a second attempt. 24GB is the tightest memory
+# here, so A10 is the row most likely to need its microbatch halved — see the
+# note on the table above for why that costs throughput and nothing else.
+#
+# It is NOT the best card per token. Holding
 # MFU constant at the 9.8% the sibling dim-768 run measured, $26 buys:
 #
 #     H100       6.6h   41,100 tok/s   0.97B tokens
@@ -80,7 +120,7 @@ HARDWARE = {
 # dispatch fix should have moved it into the first camp — but that was measured
 # on MPS, not CUDA, so `survey` is what confirms which camp it is actually in.
 # The rows above were computed at the OLD 9.8% MFU and are now pessimistic.
-GPU = "A100-80GB"
+GPU = "A10"
 
 # What is actually available to spend. The Starter plan's monthly credit is
 # $30; the margin covers the survey, the calibration, the image build's CPU
@@ -150,7 +190,7 @@ VOLUMES = {"/ckpts": ckpt_vol, "/cache": cache_vol}
 
 
 def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
-         ckpt_dir: str) -> dict:
+         ckpt_dir: str, on_checkpoint=None, stall_minutes: float = 20.0) -> dict:
     """
     Import the training script and run it with the budget wired in.
 
@@ -166,6 +206,10 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
         rate          -- $/hour, for the spend figures in the log
         micro_batch   -- sequences per forward; set by the card's memory
         ckpt_dir      -- directory on the mounted volume to checkpoint into
+        on_checkpoint -- called after each save; pass the volume's `commit` to
+                         make checkpoints survive a killed container
+        stall_minutes -- idle time the training loop's watchdog treats as a
+                         hang, after which it exits rather than keep billing
 
     Returns:
         The training script's summary dict.
@@ -179,6 +223,7 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
     os.environ["MYTHOS_RATE_PER_HR"] = str(rate)
     os.environ["MYTHOS_MICRO_BATCH"] = str(micro_batch)
     os.environ["MYTHOS_CKPT_DIR"] = ckpt_dir
+    os.environ["MYTHOS_STALL_MINUTES"] = str(stall_minutes)
 
     sys.path.insert(0, "/root/training")
     spec = importlib.util.spec_from_file_location(
@@ -186,10 +231,11 @@ def _run(target_tokens: int, max_hours: float, rate: float, micro_batch: int,
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.main()
+    return module.main(on_checkpoint=on_checkpoint)
 
 
-@app.function(image=image, gpu=GPU, volumes=VOLUMES, timeout=25 * 60)
+@app.function(image=image, gpu=GPU, volumes=VOLUMES, timeout=25 * 60,
+              retries=0)
 def measure(gpu_name: str = GPU, minutes: float = 6.0) -> dict:
     """
     Time the real training loop on whatever GPU this container was given.
@@ -212,7 +258,7 @@ def measure(gpu_name: str = GPU, minutes: float = 6.0) -> dict:
     Returns:
         The summary dict, plus `gpu`, `rate` and `tokens_per_dollar`.
     """
-    rate, micro_batch = HARDWARE[gpu_name]
+    rate, _vram, micro_batch = HARDWARE[gpu_name]
     summary = _run(
         # Large enough that the measurement is never the thing that stops the
         # run — `minutes` should be. Warmup is 100 steps, so this leaves it.
@@ -232,7 +278,7 @@ def measure(gpu_name: str = GPU, minutes: float = 6.0) -> dict:
 
 
 @app.function(image=image, gpu=GPU, volumes=VOLUMES,
-              timeout=TIMEOUT_HOURS * 60 * 60)
+              timeout=TIMEOUT_HOURS * 60 * 60, retries=0)
 def train(gpu_name: str = GPU, hours: float | None = None,
           target_tokens: int = TARGET_TOKENS,
           budget: float = CREDIT_BUDGET) -> dict:
@@ -267,7 +313,7 @@ def train(gpu_name: str = GPU, hours: float | None = None,
     Returns:
         The training script's summary dict.
     """
-    rate, micro_batch = HARDWARE[gpu_name]
+    rate, _vram, micro_batch = HARDWARE[gpu_name]
     if hours is None:
         hours = min(budget / rate, TIMEOUT_HOURS - 0.25)
     summary = _run(
@@ -276,6 +322,10 @@ def train(gpu_name: str = GPU, hours: float | None = None,
         rate=rate,
         micro_batch=micro_batch,
         ckpt_dir="/ckpts",
+        # Committing after every save, not just at the end, is what makes a
+        # killed run recoverable: a volume write only survives the container
+        # once commit() has returned.
+        on_checkpoint=ckpt_vol.commit,
     )
     ckpt_vol.commit()
 
@@ -382,8 +432,110 @@ def calibrate(minutes: float = 6.0):
 
 
 @app.local_entrypoint()
-def train_long(gpu: str = GPU, budget: float = CREDIT_BUDGET,
-               target_tokens: int = TARGET_TOKENS,
+def status(download: str = "", to: str = "."):
+    """
+    Show what is on the checkpoint volume, and optionally pull a file down.
+
+    This is the "did it work, and where is the model" command. It needs no GPU
+    and costs nothing, so it is safe to run against a detached run at any
+    point — including while it is still training, since checkpoints are
+    committed as they are written.
+
+    Reads `runs.jsonl`, which each finished leg appends a line to. That file
+    is the durable record of why a run stopped: the container's logs say more
+    but are gone once it is reaped, and a leg killed by the stall watchdog or
+    the function timeout writes no line at all, which is itself the signal
+    that something went wrong rather than merely ended.
+
+    Args:
+        download -- a filename from the listing, or "latest" for the newest
+                    checkpoint; empty just lists
+        to       -- local directory to write the download into
+
+    A 3.7GB checkpoint over this path is slower than the CLI, which does it
+    in parallel chunks:
+
+        modal volume get openmythos-300m-ckpts step_0012000.pt .
+    """
+    import json
+    import os
+    import time
+
+    try:
+        entries = ckpt_vol.listdir("/", recursive=True)
+    except Exception as exc:
+        print(f"  Could not read the volume: {type(exc).__name__}: {exc}")
+        print("  If no run has started yet, this is expected — the volume is")
+        print("  created on first use.")
+        return
+
+    files = [e for e in entries if getattr(e, "size", 0) > 0]
+    if not files:
+        print("  Volume is empty: no run has checkpointed yet.")
+        return
+
+    ckpts = sorted(
+        (e for e in files if e.path.endswith(".pt") and "measure-" not in e.path),
+        key=lambda e: e.path,
+    )
+
+    print("=" * 78)
+    print(f"  openmythos-300m-ckpts — {len(files)} files, "
+          f"{sum(e.size for e in files) / 1e9:.2f}GB")
+    print("=" * 78)
+    for e in sorted(files, key=lambda e: e.mtime):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e.mtime))
+        tag = "  <- newest checkpoint" if ckpts and e.path == ckpts[-1].path else ""
+        print(f"  {when}  {e.size / 1e6:>9.1f}MB  {e.path}{tag}")
+
+    # The run history, newest last.
+    history = [e for e in files if e.path.endswith("runs.jsonl")]
+    if history:
+        print()
+        print("  Run history (runs.jsonl):")
+        raw = b"".join(ckpt_vol.read_file(history[0].path.lstrip("/")))
+        for line in raw.decode().splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            mfu = f"{100 * r['mfu']:.1f}%" if r.get("mfu") else "—"
+            print(f"    step {r['steps']:>7,} | {r['tokens'] / 1e9:>6.3f}B tok "
+                  f"| loss {r['eval_loss']:.4f} | {r['tok_per_sec']:>7,.0f} tok/s "
+                  f"| MFU {mfu:>6} | {r['hours']:.2f}h | {r['stop_reason']}")
+    else:
+        print()
+        print("  No runs.jsonl. Either nothing has finished a leg yet, or a leg")
+        print("  was killed before it could write one (stall watchdog, function")
+        print("  timeout, or OOM). Check `modal app logs` for which.")
+
+    if not download:
+        if ckpts:
+            print()
+            print("  Pull the newest down with:  modal run modal_300m.py::status "
+                  "--download latest")
+        return
+
+    name = ckpts[-1].path if download == "latest" else download
+    if not any(e.path == name or e.path == "/" + name for e in files):
+        print(f"\n  {name}: not on the volume.")
+        return
+
+    dest = os.path.join(to, os.path.basename(name))
+    print(f"\n  Downloading {name} -> {dest}")
+    written = 0
+    with open(dest, "wb") as fh:
+        for chunk in ckpt_vol.read_file(name.lstrip("/")):
+            fh.write(chunk)
+            written += len(chunk)
+    print(f"  Wrote {written / 1e6:.1f}MB to {dest}")
+
+
+@app.local_entrypoint()
+def train_long(gpu: str = GPU, hours: float = 0.0,
+               budget: float = CREDIT_BUDGET,
+               target_tokens: int = 0,
+               auto_target: bool = True,
                hours_per_leg: float = TIMEOUT_HOURS - 0.25,
                max_legs: int = 12):
     """
@@ -412,32 +564,73 @@ def train_long(gpu: str = GPU, budget: float = CREDIT_BUDGET,
 
     Args:
         gpu           -- key into HARDWARE; the card every leg rents
+        hours         -- total wall clock to train for; 0 means "whatever the
+                         budget affords". Given both, the stricter wins, so
+                         `--hours 10` on a $26 budget stops at ten hours and
+                         `--budget 5` stops at $5 whichever comes first
         budget        -- dollars for the whole chain, not per leg
-        target_tokens -- token target for the whole run; sets the schedule
+        target_tokens -- token target for the whole run; sets the schedule.
+                         0 with auto_target on means measure it
+        auto_target   -- measure throughput for a few minutes first and set
+                         the token target from it
         hours_per_leg -- wall clock per leg, kept under Modal's 24h cap
         max_legs      -- hard stop on the number of legs
 
     Run it detached, or closing the laptop ends the chain at the current leg:
 
-        modal run --detach modal_300m.py::train_long --budget 26 --gpu L4
+        modal run --detach modal_300m.py::train_long --gpu A10 --hours 10
     """
     if gpu not in HARDWARE:
         print(f"  {gpu}: not in HARDWARE ({', '.join(HARDWARE)})")
         return
 
-    rate, _ = HARDWARE[gpu]
+    rate, vram, micro_batch = HARDWARE[gpu]
     hours_per_leg = min(hours_per_leg, TIMEOUT_HOURS - 0.25)
 
+    # Hours and dollars are two spellings of the same limit; keep the stricter
+    # one so neither can be overrun by naming the other.
+    if hours > 0:
+        budget = min(budget, hours * rate)
+
     print("=" * 78)
-    print(f"  Chaining up to {max_legs} legs of <={hours_per_leg:.2f}h on {gpu} "
-          f"at ${rate:.2f}/h")
-    print(f"  Budget ${budget:.2f} = {budget / rate:.1f}h; "
-          f"target {target_tokens / 1e9:.2f}B tokens")
+    print(f"  {gpu}: {vram}GB, ${rate:.2f}/h, microbatch {micro_batch}")
+    print(f"  Budget ${budget:.2f} = {budget / rate:.2f}h, "
+          f"in legs of <={hours_per_leg:.2f}h (max {max_legs})")
     print("=" * 78)
 
     spent = 0.0
     last_steps = -1
     summary = None
+
+    # Sizing the token target before the run rather than guessing it. The
+    # target sets total_steps and so the cosine schedule, so getting it wrong
+    # is not a rounding error: too high and the run is guillotined with its
+    # learning rate halfway down, too low and it anneals early and sits idle.
+    # Five minutes on the same card is the cheapest way to not guess, and on
+    # an A10 it costs about a dime.
+    if target_tokens <= 0:
+        if not auto_target:
+            print("  Need --target-tokens, or --auto-target to measure one.")
+            return
+        print("\n--- measuring throughput to size the schedule (5 min) ---")
+        probe = measure.with_options(gpu=gpu, timeout=25 * 60).remote(
+            gpu_name=gpu, minutes=5.0
+        )
+        spent += probe["hours"] * rate
+        usable_hours = max(budget - spent, 0.0) / rate
+        affordable = probe["tok_per_sec"] * usable_hours * 3600.0
+        # 10% under, so the schedule finishes inside the budget instead of
+        # being cut off by it.
+        target_tokens = max(10_000_000, int(affordable * 0.9 / 1e7) * 10_000_000)
+        mfu = probe["mfu"]
+        print(f"  {probe['tok_per_sec']:,.0f} tok/s on {probe['device']}"
+              + (f"  ({100 * mfu:.1f}% MFU)" if mfu else ""))
+        print(f"  ${budget - spent:.2f} left = {usable_hours:.2f}h "
+              f"-> target {target_tokens / 1e9:.2f}B tokens")
+        print(f"  (Chinchilla-optimal for 304M is "
+              f"{CHINCHILLA_TOKENS / 1e9:.1f}B; this run is "
+              f"{CHINCHILLA_TOKENS / max(target_tokens, 1):.0f}x undertrained, "
+              "expected at this budget.)")
 
     for leg in range(1, max_legs + 1):
         remaining = budget - spent
