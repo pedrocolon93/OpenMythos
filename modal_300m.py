@@ -332,9 +332,15 @@ def measure(gpu_name: str = GPU, minutes: float = 6.0) -> dict:
         max_hours=minutes / 60.0,
         rate=rate,
         micro_batch=micro_batch,
-        # A throwaway directory, so a measurement never becomes something the
-        # real run resumes from.
-        ckpt_dir=f"/ckpts/measure-{gpu_name}",
+        # Container-local, NOT the volume. It was /ckpts/measure-<gpu>, which
+        # kept a measurement's checkpoints on durable storage -- so measuring
+        # the same card twice made the second run RESUME from the first, and
+        # report its cumulative step count against one run's elapsed time.
+        # That inflated an A10 measurement by 2.3x (21 cumulative steps, only
+        # 10 of them new) and very nearly picked the wrong GPU. /tmp dies with
+        # the container, so a probe is always a cold start and can never
+        # become something the real run resumes from either.
+        ckpt_dir="/tmp/measure",
     )
     summary["gpu"] = gpu_name
     summary["rate"] = rate
