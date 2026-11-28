@@ -324,12 +324,18 @@ enforces rather than trusting:
   control at step 0, verified by forward pass.
 
 ```bash
+# The arm, as it was actually run (gate_init 0.01, all three sites, attend)
 modal run --detach modal_300m.py::train_long --gpu H100 --hours 3 \
     --target-tokens 250000000 --no-auto-target \
-    --run concept-mean-e --concept on --sites e --combiner mean --seed 0
+    --run concept-attend --concept on --sites embed,e,attn \
+    --combiner attend --gate-init 0.01 --seed 0
+
+# Its seeded control: same seed, no channel, its own directory
+modal run --detach modal_300m.py::train_long --gpu H100 --budget 10 \
+    --target-tokens 250000000 --no-auto-target --run control-s0 --seed 0
 
 modal run modal_300m.py::compare \
-    --control step_0001907.pt --arm concept-mean-e/step_0001907.pt
+    --control control-s0/step_0001907.pt --arm concept-attend/step_0001907.pt
 ```
 
 `compare` re-scores both checkpoints on the *same* fixed slice — the first 64
@@ -371,7 +377,12 @@ there is internal evidence no difference in initialization can produce.
 Re-running the control seeded would make it properly paired, at the cost of
 another ~$8. It was not done because the credit does not cover both.
 
-### The 300M A/B: the result
+### The 300M A/B: the first, unpaired result (superseded)
+
+> **Superseded by the paired control below.** The numbers in this section
+> compare the arm against the unseeded control of 2026-11-11. Against a
+> seeded control that shares the arm's base weights, the arm loses.
+
 
 Both checkpoints scored on one identical 524,288-token slice
 (`modal run modal_300m.py::compare`), 1,907 steps and 250M tokens each:
@@ -424,3 +435,54 @@ channel. The dim-512 sweep's 90.3% remains the best estimate of the cost.
 
 Curves: `scripts/plot_curves.py`, which collapses an OOM-retried or resumed
 log to the attempt that actually finished.
+
+### The 300M A/B, paired: the result reverses
+
+The control was re-run on 2026-11-28 with `--seed 0` into `control-s0`:
+the same base weights the arm was built from, the same unshuffled
+FineWeb-Edu stream, the same code, an H100, 250M tokens in 2.05h for $8.08.
+Scored against the arm on the same 524,288-token slice:
+
+| category | seeded control | concept arm | delta | tokens |
+|---|---|---|---|---|
+| **overall** | **3.9400** | 3.9617 | **+0.0216** | 524,288 |
+| span_end | 3.8509 | 3.8634 | +0.0125 | 60,103 |
+| unigram | 3.9485 | 3.9646 | +0.0160 | 332,035 |
+| after_span | 3.9654 | 4.0057 | +0.0403 | 110,165 |
+| none | 3.9285 | 3.9657 | +0.0373 | 21,985 |
+
+Positive deltas favour the control. **The arm is behind in every category.**
+The training curves say the same thing: the two runs are level to within
+0.01 through step 1000 (4.201 vs 4.206), and the arm falls behind from there
+(step 1500: 3.974 vs 3.992; step 1900: 3.878 vs 3.894). Unlike an eval slice,
+that cannot be one unlucky batch.
+
+What this does to the earlier reading:
+
+- **The −0.0087 "win" was the control's draw, not the channel.** The two
+  controls differ only by initialization (and the code between 2026-11-11
+  04:30 and the A/B wiring), and they are 0.030 apart on the same slice
+  (3.9704 vs 3.9400). That is ten times the ±0.003 seed spread measured at
+  dim 768 on the small sweeps, so that figure does not carry to a 2h, 250M
+  run; the honest seed spread at this scale is unknown, and is plausibly as
+  large as the effects being chased.
+- **The per-category gradient survives only in a weak form.** `span_end` is
+  still where the arm loses least (+0.013 against +0.037–0.040 at positions
+  the table never touches), so the vector it injects is still worth something
+  locally. But the channel costs more elsewhere than it buys there. The
+  earlier argument — that a gain concentrated at `span_end` cannot come from
+  initialization — was right about the gradient and wrong about its sign.
+- **The gates opening is not evidence of benefit.** They grew 2–6× and the
+  model is worse; a model can open a channel that hurts the global loss
+  because each gate follows its local gradient.
+- **The scale trend is steeper than recorded.** At dim 512 the channel won
+  (−0.084 at `span_end`); at 300M, paired, it loses overall. Whether that is
+  attenuation reaching zero or this configuration (`attend` combiner, all
+  three sites, gate 0.01) being worse than the dim-512 one is not separable
+  from this pair.
+
+Still n=1 per side, and the arm ran on an H200 where the control ran on an
+H100 (bf16 numerics differ slightly by card, not by 0.02). The conclusion the
+pair supports: **at 300M and 250M tokens, this ConceptNet channel does not
+help, and probably hurts**, and the next run worth paying for is a second
+seed of each, not a larger arm.

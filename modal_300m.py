@@ -533,7 +533,7 @@ def score(ckpt: str, batches: int = 64, micro_batch: int = 8) -> dict:
 
     Args:
         ckpt        -- path on the volume, e.g. "step_0001907.pt" or
-                       "concept-mean-e/step_0001907.pt"
+                       "concept-attend/step_0001907.pt"
         batches     -- microbatches to score; 64 is ~524k tokens
         micro_batch -- sequences per forward
 
@@ -949,7 +949,7 @@ def scoreone(ckpt: str, gpu: str = "H100", batches: int = 64):
     cheapest: 64 microbatches is about 30 seconds of H100.
 
     Args:
-        ckpt    -- path on the volume, e.g. "concept-mean-e/step_0001907.pt"
+        ckpt    -- path on the volume, e.g. "concept-attend/step_0001907.pt"
         gpu     -- card to score on
         batches -- microbatches to score
     """
@@ -983,7 +983,7 @@ def compare(control: str, arm: str, gpu: str = "H100", batches: int = 64):
     the same card and the same slice.
 
         modal run modal_300m.py::compare \
-            --control step_0001907.pt --arm concept-mean-e/step_0001907.pt
+            --control control-s0/step_0001907.pt --arm concept-attend/step_0001907.pt
 
     Args:
         control -- path on the volume of the no-concept checkpoint
